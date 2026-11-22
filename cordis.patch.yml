@@ -1,0 +1,4 @@
+- insert:
+    - id: approval-intercept
+      name: '@local/approval-intercept'
+      config: {}
