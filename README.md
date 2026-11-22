@@ -31,6 +31,10 @@
 - 审批策略为 `never` 时服务在派发前就拒绝，本插件不会参与。
 - 会话标题是尽力读取的投影；取不到时显示会话 id。
 
+## 本地验证
+
+`node scripts/host-harness.mjs` 用假 Host 跑一遍 Host 半的全部分支：无页面上报、其它会话拦截、允许 / 拒绝 / 默认卡片、超时、忽略、请求中止、子代理跳过、被监视会话放行、隐藏页面、首页、presence 过期、坏 token、外部 Origin。
+
 ## English
 
 Approvals in the desktop profile are answered by the Web UI card rendered into the requesting Session's own conversation column. When the user is looking at another Session, that card waits where nobody sees it.
