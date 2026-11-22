@@ -335,6 +335,10 @@ export function apply(ctx) {
         }),
         color: 'WARN',
         timeout: NOTICE_TIMEOUT_SECONDS,
+        // A display label only: no `sessionId`, because a notice bound to a
+        // Session also injects a follow-up message into that Session on every
+        // reaction, and deciding an approval must not queue a new turn.
+        sessionTitle: label,
         actions: [
           { id: 'allow', label: '允许一次 · Allow once', variant: 'primary' },
           { id: 'deny', label: '拒绝 · Reject', variant: 'danger' },
