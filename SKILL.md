@@ -40,9 +40,9 @@ appears as a notice card in the top-left of the conversation window:
 - Clicking **允许一次** in the notice resolves the request as `allowed-once`;
   the requesting tool continues without an extra turn or user message.
 - Clicking **拒绝** resolves it as `rejected`.
-- Clicking **默认卡片**, waiting 120 seconds, or swiping the card left returns
-  the decision to the official card; the page switches to Session B and the
-  official approval card is visible there.
+- Clicking **默认卡片** switches the page to Session B and shows the official
+  approval card there. Leaving the card alone for 120 seconds or swiping it left
+  only hands the decision back to the official card; it never moves the view.
 - With the page on Session B itself, the ordinary approval card appears and no
   notice is raised.
 - Approvals raised by delegated subagents are not claimed by this plugin.

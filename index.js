@@ -355,11 +355,18 @@ export function apply(ctx) {
     if (outcome.action === 'button') {
       if (outcome.buttonId === 'allow') return 'allowed-once'
       if (outcome.buttonId === 'deny') return 'rejected'
-      // 'card' falls through: the official card takes the decision.
+      // 'card' falls through: the official card takes the decision, and the
+      // user asked for it, so that Session becomes the one on screen.
+      requestOpen(sessionId)
+      return next()
     }
-    // Timeout, dismissal, a body click, eviction, or the explicit third button:
-    // hand the request back to the ordinary answerer and show that Session.
-    requestOpen(sessionId)
+    if (outcome.action === 'opened') {
+      // A body click is the user asking to go to that Session.
+      requestOpen(sessionId)
+      return next()
+    }
+    // Timeout, dismissal, or eviction: hand the decision back without moving
+    // the user's view; an ignored card is not a navigation request.
     return next()
   }
 
