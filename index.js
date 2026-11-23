@@ -160,23 +160,20 @@ function titleFromValues(values) {
 /**
  * Render the notice body for one intercepted request.
  *
- * @param {{ toolName: string, reason: string, label: string, sessionId: string }} spec - request facts.
+ * The card caps its body at about six lines and scrolls beyond that, so the
+ * body leads with the requester's own description; the tool name sits in the
+ * card title and the Session in its footer. A long bilingual preamble used to
+ * push the description below the visible fold, which read as if the card had
+ * no description at all.
+ *
+ * @param {{ reason: string }} spec - request facts.
  * @returns {string} the card body.
  */
 export function noticeBody(spec) {
-  const reason = spec.reason === '' ? '（未说明 / not stated）' : spec.reason
+  const reason = spec.reason === '' ? '（请求没有说明原因）' : spec.reason
   return [
-    '当前界面不在这个会话，所以把这次审批放到了这张卡片上。',
-    'The main Conversation is not showing this Session, so the approval is offered here.',
-    '',
-    `工具 / Tool: ${spec.toolName}`,
-    `原因 / Reason: ${reason}`,
-    `会话 / Session: ${spec.label}`,
-    `会话 ID / Session id: ${spec.sessionId}`,
-    '',
-    '用「允许一次」或「拒绝」在这里决定；点「默认卡片」把决定交回官方审批卡片。',
-    'Choose allow once or reject here, or fall back to the official approval card.',
-    `${NOTICE_TIMEOUT_SECONDS} 秒内没有选择，这张卡会关闭并交回官方审批卡片。`,
+    `描述：${reason}`,
+    '点「默认卡片」交回官方审批卡片；超时也会退回。',
   ].join('\n')
 }
 
@@ -323,16 +320,14 @@ export function apply(ctx) {
     const signal = request?.signal
     if (signal?.aborted === true) return 'cancelled'
     const label = await labelOf(sessionId)
+    const toolName = clip(request?.toolName, 120) || 'unknown'
     let handle
     try {
       handle = ctx.notice.create({
-        title: '审批请求 · Approval requested',
-        notice: noticeBody({
-          toolName: clip(request?.toolName, 120) || 'unknown',
-          reason: clip(request?.reason, MAX_REASON_CHARS),
-          label,
-          sessionId,
-        }),
+        // The tool is the one fact that must stay visible: the title is a single
+        // ellipsised line, while the body scrolls.
+        title: `审批请求：${toolName}`,
+        notice: noticeBody({ reason: clip(request?.reason, MAX_REASON_CHARS) }),
         color: 'WARN',
         timeout: NOTICE_TIMEOUT_SECONDS,
         // A display label only: no `sessionId`, because a notice bound to a
