@@ -1,20 +1,19 @@
 /**
  * `@local/approval-intercept` — Client half.
  *
- * Headless: it renders nothing. Its whole job is to tell the Host which
- * Session the main Conversation is showing, so the Host can separate "the
- * user is looking at this Session" from "the approval card is rendered into a
- * column nobody is watching".
+ * The official approval card must be displayed first. This half watches the
+ * Session UI's pending interactions: when a live approval card belongs to a
+ * Session other than the one the main Conversation is showing, it asks the Host
+ * for a companion notice and then relays the notice's answer to that same
+ * pending card (`PendingApproval.answer`). The card is never replaced, so the
+ * user can always answer it directly instead.
  *
- * The identity comes from the Session list row retained by `mainView` — the
- * same fact the shell uses for the selected row, the document title, and the
- * settings panel. A page with no selected Session reports an empty id, which
- * still counts as a live page: approvals then go to a notice, because no
- * conversation column is on screen to hold the card.
+ * The third notice action ("Ask here") is handled by the Host: it sends the
+ * request's short description into the Session the user is viewing. This half
+ * only contributes that page's current Session as a fallback target.
  *
- * It also performs the Host's open-the-Session hand-off: when an intercepted
- * approval is returned to the official card, the page showing it must be the
- * one the user is on, so the Host asks the pages to switch there.
+ * It also publishes which Session the main Conversation shows, so the Host can
+ * pick the Session that receives the question.
  */
 
 window.__ModuleLoader__.load({
@@ -23,14 +22,17 @@ window.__ModuleLoader__.load({
     /** Host endpoints registered by the package's `index.js`. */
     const TOKEN_PATH = '/approval-intercept/token'
     const PRESENCE_PATH = '/approval-intercept/presence'
-    const STATE_PATH = '/approval-intercept/state'
+    const NOTICE_PATH = '/approval-intercept/notice'
+    const DISMISS_PATH = '/approval-intercept/dismiss'
 
     /** Presence heartbeat: well inside the Host's 30 s validity window. */
     const HEARTBEAT_MS = 10_000
-    /** Open-hand-off poll cadence; mirrors the notice card's own 1.5 s poll. */
-    const OPEN_POLL_MS = 2_000
-    /** A hand-off older than this is stale and must not move the user's view. */
-    const OPEN_FRESH_MS = 12_000
+    /** Let the official card render before the companion notice appears. */
+    const NOTICE_DELAY_MS = 900
+    /** Notice outcome poll cadence. */
+    const POLL_MS = 700
+    /** Give up polling after roughly one notice lifetime plus slack. */
+    const MAX_POLLS = 240
 
     /**
      * Mint one per-page identity.
@@ -60,16 +62,17 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['sessions'],
+      inject: ['sessions', 'uiSession'],
       apply(ctx) {
         const pageId = makePageId()
         let token = ''
-        let lastKey = null
-        let lastOpenSeq = 0
+        let lastPresenceKey = null
         let stopped = false
+        /** pending approval key → one notice job. */
+        const jobs = new Map()
 
         /**
-         * Read the Host's per-process presence token once.
+         * Read the Host's per-process token once.
          *
          * @returns {Promise<string>} the token.
          */
@@ -108,12 +111,12 @@ window.__ModuleLoader__.load({
          *
          * @param {boolean} force - send even when the answer did not change.
          */
-        async function report(force) {
+        async function reportPresence(force) {
           if (stopped) return
           const sessionId = mainSessionId()
           const visible = isVisible()
           const key = `${visible ? 'v' : 'h'}:${sessionId}`
-          if (!force && key === lastKey) return
+          if (!force && key === lastPresenceKey) return
           try {
             const value = await tokenValue()
             const response = await fetch(PRESENCE_PATH, {
@@ -126,62 +129,230 @@ window.__ModuleLoader__.load({
               },
               body: JSON.stringify({ pageId, sessionId, visible }),
             })
-            if (response.ok) lastKey = key
+            if (response.ok) lastPresenceKey = key
           } catch {
             // The Host may not be reachable yet; the heartbeat retries.
           }
         }
 
         /**
-         * Switch the main Conversation to one Session.
+         * POST one small JSON payload with the page token.
          *
-         * @param {string} sessionId - the target Session.
+         * @param {string} path - Host route.
+         * @param {object} payload - JSON body.
+         * @returns {Promise<object>} the decoded response.
          */
-        function navigate(sessionId) {
-          if (typeof sessionId !== 'string' || sessionId === '') return
+        async function postJson(path, payload) {
+          const value = await tokenValue()
+          const response = await fetch(path, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'include',
+            headers: {
+              'content-type': 'application/json',
+              'x-dsh-approval-intercept': value,
+            },
+            body: JSON.stringify(payload),
+          })
+          if (!response.ok) throw new Error(`request failed (${String(response.status)})`)
+          return response.json().catch(() => ({}))
+        }
+
+        /**
+         * Read one notice's outcome.
+         *
+         * @param {string} id - notice id.
+         * @returns {Promise<string>} the state, or an empty string on failure.
+         */
+        async function readNoticeState(id) {
           try {
-            ctx.get('uiWorkspace')?.openSession(sessionId)
+            const response = await fetch(`${NOTICE_PATH}?id=${encodeURIComponent(id)}`, {
+              cache: 'no-store',
+              credentials: 'include',
+            })
+            if (!response.ok) return ''
+            const payload = await response.json()
+            return typeof payload?.state === 'string' ? payload.state : ''
           } catch {
-            // Navigation is a convenience; the decision itself never depends on it.
+            return ''
           }
         }
 
         /**
-         * Honour one fresh open-the-Session hand-off from the Host.
+         * Stop one job, optionally withdrawing its notice.
+         *
+         * @param {object} job - the job record.
+         * @param {boolean} dismiss - whether the notice should be withdrawn.
          */
-        async function pollOpen() {
-          if (stopped) return
+        function finish(job, dismiss) {
+          if (job.stopped === true) return
+          job.stopped = true
+          jobs.delete(job.key)
+          if (job.timer !== 0) {
+            window.clearTimeout(job.timer)
+            job.timer = 0
+          }
+          if (job.pollTimer !== 0) {
+            window.clearTimeout(job.pollTimer)
+            job.pollTimer = 0
+          }
+          if (dismiss && job.noticeId !== '') {
+            void postJson(DISMISS_PATH, { id: job.noticeId }).catch(() => {})
+          }
+        }
+
+        /**
+         * Relay one settled notice decision to the displayed card.
+         *
+         * @param {object} job - the job record.
+         * @param {'allowed-once' | 'rejected'} outcome - the decision.
+         */
+        async function answerCard(job, outcome) {
+          if (job.pending.answerable === false) return
           try {
-            const response = await fetch(STATE_PATH, { cache: 'no-store', credentials: 'include' })
-            if (!response.ok) return
-            const payload = await response.json()
-            const open = payload?.open
-            if (open === null || typeof open !== 'object') return
-            if (typeof open.seq !== 'number' || open.seq <= lastOpenSeq) return
-            lastOpenSeq = open.seq
-            if (typeof open.ts !== 'number' || Date.now() - open.ts > OPEN_FRESH_MS) return
-            navigate(open.sessionId)
+            await job.pending.answer(outcome)
           } catch {
-            // The next poll retries.
+            // The user answered the card directly, or it was withdrawn.
+          }
+        }
+
+        /**
+         * Poll one notice until it settles.
+         *
+         * @param {object} job - the job record.
+         */
+        async function poll(job) {
+          if (job.stopped === true) return
+          job.polls += 1
+          if (job.polls > MAX_POLLS) {
+            finish(job, true)
+            return
+          }
+          const state = await readNoticeState(job.noticeId)
+          if (job.stopped === true) return
+          if (state === 'pending' || state === '') {
+            job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
+            return
+          }
+          if (state === 'allow') await answerCard(job, 'allowed-once')
+          else if (state === 'deny') await answerCard(job, 'rejected')
+          // 'ask', 'timeout', 'dismissed', and 'cancelled' leave the card as the
+          // only surface; nothing else to relay.
+          finish(job, false)
+        }
+
+        /**
+         * Ask the Host for the companion notice of one displayed card.
+         *
+         * @param {object} job - the job record.
+         */
+        async function raise(job) {
+          if (job.stopped === true) return
+          job.timer = 0
+          // The card may have been answered, or the user may have switched to
+          // its Session while the timer was pending.
+          if (job.pending.answerable === false) {
+            finish(job, false)
+            return
+          }
+          if (job.sessionId === mainSessionId()) {
+            finish(job, false)
+            return
+          }
+          const pending = job.pending
+          const payload = {
+            sessionId: job.sessionId,
+            toolName: pending.toolName,
+            currentSessionId: mainSessionId(),
+            ...(pending.callId === undefined ? {} : { callId: pending.callId }),
+            ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}),
+          }
+          try {
+            const result = await postJson(NOTICE_PATH, payload)
+            if (job.stopped === true) return
+            if (typeof result?.id !== 'string' || result.id === '') {
+              finish(job, false)
+              return
+            }
+            job.noticeId = result.id
+            job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
+          } catch {
+            // No notice is not an error: the card is still the primary surface.
+            finish(job, false)
+          }
+        }
+
+        /**
+         * Reconcile the pending approval cards against live jobs.
+         */
+        function scan() {
+          if (stopped) return
+          let snapshot
+          try {
+            snapshot = ctx.uiSession.sessionStatus.getSnapshot()
+          } catch {
+            return
+          }
+          const main = mainSessionId()
+          const live = new Set()
+          for (const [sessionId, status] of snapshot) {
+            const pending = status?.pendingInteraction
+            if (pending === undefined || pending === null) continue
+            if (pending.kind !== 'approval') continue
+            if (pending.answerable === false) continue
+            const key = pending.key
+            live.add(key)
+            if (sessionId === main) continue
+            if (jobs.has(key)) continue
+            const job = {
+              key,
+              pending,
+              sessionId,
+              noticeId: '',
+              timer: 0,
+              pollTimer: 0,
+              polls: 0,
+              stopped: false,
+            }
+            jobs.set(key, job)
+            job.timer = window.setTimeout(() => { void raise(job) }, NOTICE_DELAY_MS)
+          }
+          for (const job of [...jobs.values()]) {
+            if (job.sessionId === main) {
+              finish(job, job.noticeId !== '')
+              continue
+            }
+            if (!live.has(job.key)) finish(job, job.noticeId !== '')
           }
         }
 
         ctx.effect(() => {
-          const dispose = ctx.sessions.list.subscribe(() => { void report(false) })
-          void report(true)
-          const heartbeat = window.setInterval(() => { void report(true) }, HEARTBEAT_MS)
-          const openTimer = window.setInterval(() => { void pollOpen() }, OPEN_POLL_MS)
-          void pollOpen()
-          const onVisibility = () => { void report(true) }
+          const disposers = [
+            ctx.sessions.list.subscribe(() => {
+              void reportPresence(false)
+              scan()
+            }),
+            ctx.uiSession.sessionStatus.subscribe(() => { scan() }),
+          ]
+          void reportPresence(true)
+          scan()
+          const heartbeat = window.setInterval(() => { void reportPresence(true) }, HEARTBEAT_MS)
+          const onVisibility = () => { void reportPresence(true) }
           document.addEventListener('visibilitychange', onVisibility)
           return () => {
             stopped = true
             window.clearInterval(heartbeat)
-            window.clearInterval(openTimer)
             document.removeEventListener('visibilitychange', onVisibility)
-            dispose?.()
+            for (const job of [...jobs.values()]) finish(job, job.noticeId !== '')
+            for (const dispose of disposers) {
+              try {
+                dispose?.()
+              } catch {
+                // A disposed source needs no further cleanup.
+              }
+            }
           }
-        }, 'approval-intercept: Session presence')
+        }, 'approval-intercept: Session presence and notice companion')
       },
     }
   },

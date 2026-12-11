@@ -1,23 +1,23 @@
 /**
- * Offline harness for the approval-intercept Host half.
+ * Offline harness for the approval-intercept Host half: `node scripts/host-harness.mjs`.
  *
- * Builds a fake Cordis context (notice, web server, events, logger), then drives
- * the registered routes and approval listener through the paths that matter:
- * no page (delegate), a page on another Session (notice), allow, reject,
- * default-card hand-off, timeout, abort, subagent skip, and the fallbacks.
+ * Builds a fake Cordis context (notice, web server, agents, projection reads),
+ * then drives the registered routes and the pure decision helpers.
  */
 
-// Offline harness for the approval-intercept Host half: `node scripts/host-harness.mjs`.
 import { Readable } from 'node:stream'
-import { apply } from '../index.js'
+
+const host = await import('../index.js')
 
 const routes = new Map()
-const listeners = []
-let noticeSequence = 0
 const notices = new Map()
+const steered = []
+const warnings = []
+let noticeSequence = 0
+let connectionStub
 
 const ctx = {
-  logger: { warn() {}, info() {} },
+  logger: { warn: (message) => warnings.push(String(message)) },
   webServer: {
     getOrigin: () => 'http://127.0.0.1:6641',
     register({ path, handler }) {
@@ -26,14 +26,22 @@ const ctx = {
     },
   },
   effect(fn) {
-    const dispose = fn()
-    return () => { if (typeof dispose === 'function') dispose() }
+    return fn()
   },
-  on(name, listener, options) {
-    listeners.push({ name, listener, options })
-    return () => {}
+  get(name) {
+    if (name === 'connection') return connectionStub
+    if (name === 'sessionController') {
+      return {
+        projections: async ({ sessionId }) => ({ values: { title: sessionId === 'session-B' ? '待审批的会话' : sessionId } }),
+      }
+    }
+    return undefined
   },
-  get() { return undefined },
+  agents: {
+    get: (id) => (id === 'session-main' || id === 'session-other'
+      ? { steer: (message) => { steered.push({ id, message }) } }
+      : undefined),
+  },
   notice: {
     create(options) {
       noticeSequence += 1
@@ -46,181 +54,196 @@ const ctx = {
       const record = notices.get(id)
       if (record === undefined) return false
       notices.delete(id)
-      record.resolve({ noticeId: id, action: 'cancelled', reason: 'dismissed-by-caller' })
+      record.resolve({ noticeId: id, action: 'dismissed' })
       return true
     },
   },
 }
 
-apply(ctx)
+host.apply(ctx)
 
-const approval = listeners.find((entry) => entry.name === 'approval/request')
-if (approval === undefined) throw new Error('no approval listener registered')
-if (approval.options?.prepend !== true) throw new Error('listener is not prepended')
+const settle = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve() }
 
-const settle = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve() }
-
-const check = (label, actual, expected) => {
+const checks = []
+function check(label, actual, expected) {
   const ok = JSON.stringify(actual) === JSON.stringify(expected)
   if (!ok) throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+  checks.push(label)
   console.log(`ok  ${label} = ${JSON.stringify(actual)}`)
 }
 
-const latestNotice = () => [...notices.values()].at(-1)
+async function getJson(path, headers = {}) {
+  const handler = routes.get(path.split('?')[0])
+  const res = { status: 0, writeHead(status) { this.status = status; return this }, end(payload) { this.payload = payload } }
+  await handler({ method: 'GET', url: path, headers }, res)
+  return { status: res.status, body: res.payload === undefined ? undefined : JSON.parse(res.payload) }
+}
 
-async function getJson(path) {
+async function postJson(path, payload, headers = {}) {
   const handler = routes.get(path)
-  const res = { status: 0, writeHead(status) { this.status = status }, end(payload) { this.payload = payload } }
-  handler({ method: 'GET', headers: {} }, res)
-  return JSON.parse(res.payload)
-}
-
-const token = (await getJson('/approval-intercept/token')).token
-
-async function report(pageId, sessionId, visible = true) {
-  const handler = routes.get('/approval-intercept/presence')
-  const req = Readable.from([Buffer.from(JSON.stringify({ pageId, sessionId, visible }), 'utf8')])
+  const req = Readable.from([Buffer.from(JSON.stringify(payload), 'utf8')])
   req.method = 'POST'
-  req.headers = { origin: 'http://127.0.0.1:6641', 'x-dsh-approval-intercept': token }
-  const res = {
-    status: 0,
-    writeHead(status) { this.status = status; return this },
-    end(payload) { this.payload = payload ?? '' },
+  req.url = path
+  req.headers = {
+    origin: 'dsh-app://app',
+    'x-dsh-approval-intercept': TOKEN,
+    ...headers,
   }
+  const res = { status: 0, writeHead(status) { this.status = status; return this }, end(payload) { this.payload = payload } }
   await handler(req, res)
-  if (res.status !== 200) throw new Error(`presence report failed: ${String(res.status)} ${String(res.payload)}`)
+  return { status: res.status, body: res.payload === undefined ? undefined : JSON.parse(res.payload) }
 }
 
-function requestOf(sessionId, extra = {}) {
-  return {
-    agent: { id: sessionId, session: { id: sessionId, header: { origin: 'main' } } },
-    toolName: 'request_approval',
-    reason: 'test harness',
-    ...extra,
-  }
-}
+const tokenResult = await getJson('/approval-intercept/token')
+const TOKEN = tokenResult.body.token
 
-let delegated = 0
-const next = async () => { delegated += 1; return 'unavailable' }
+// ---- pure helpers -------------------------------------------------------
+check('notice body leads with the description', host.noticeBody({ reason: '执行一次命令' }).startsWith('描述：执行一次命令'), true)
+check('notice body mentions the ask action', host.noticeBody({ reason: 'x' }).includes('在当前会话询问'), true)
+check('notice body names the empty reason', host.noticeBody({ reason: '' }).includes('（请求没有说明原因）'), true)
+check('approval identity is stable', host.approvalIdentity({ sessionId: 's', toolName: 't', reason: 'r' }), 's\u0000\u0000t\u0000r')
+check('approval identity separates call ids', host.approvalIdentity({ sessionId: 's', callId: 'c1', toolName: 't' }) === host.approvalIdentity({ sessionId: 's', callId: 'c2', toolName: 't' }), false)
 
-/** Start one request and give the listener a beat to raise its notice. */
-async function start(sessionId, extra = {}) {
-  const outcome = approval.listener(requestOf(sessionId, extra), next)
-  const settled = Promise.resolve(outcome).then((value) => ({ value }))
-  await settle()
-  return { outcome: settled }
-}
+const question = host.approvalQuestionText({
+  sessionId: 'session-B',
+  sessionTitle: '待审批的会话',
+  toolName: 'request_approval',
+  reason: '删除临时目录',
+})
+check('question names the pending Session', question.includes('"待审批的会话" (session-B)'), true)
+check('question names the tool', question.includes('Tool: request_approval'), true)
+check('question quotes the reason', question.includes('Request reason: 删除临时目录'), true)
+check('question tells the model not to decide', question.includes('do not claim it was approved or rejected'), true)
+check('question is model-facing English', /<approval_question>[\s\S]*Explain what the request would do/.test(question), true)
+const longReason = host.approvalQuestionText({ sessionId: 's', sessionTitle: '', toolName: 't', reason: 'x'.repeat(2000) })
+check('question clips a long reason', longReason.includes('…'), true)
+check('question stays bounded', longReason.length < 1200, true)
 
-/** Resolve the newest notice and read the approval outcome. */
-async function answer(started, result) {
-  const record = latestNotice()
-  if (record === undefined) throw new Error('no notice was raised')
-  notices.delete(record.id)
-  record.resolve({ noticeId: record.id, ...result })
-  return (await started.outcome).value
-}
+check('ask target picks the newest visible Session',
+  host.pickAskTarget([
+    { sessionId: 'old', visible: true, at: 1000 },
+    { sessionId: 'new', visible: true, at: 2000 },
+    { sessionId: 'hidden', visible: false, at: 3000 },
+    { sessionId: 'expired', visible: true, at: 0 },
+  ], 'fallback', 30_000, 30_000), 'new')
+check('ask target ignores an expired report',
+  host.pickAskTarget([{ sessionId: 'expired', visible: true, at: 0 }], 'fallback', 30_001, 30_000), 'fallback')
+check('ask target falls back to the raising page',
+  host.pickAskTarget([], 'session-main', 1000, 30_000), 'session-main')
+check('ask target rejects an empty choice',
+  host.pickAskTarget([{ sessionId: '', visible: true, at: 9 }], '', 1000, 30_000), '')
 
-// 1. No page has reported: delegate to the official card.
-check('no page delegates', await approval.listener(requestOf('session-B'), next), 'unavailable')
-check('no notice raised', notices.size, 0)
+check('origin: missing is accepted', host.originAllowed(undefined, 'http://127.0.0.1:6641'), true)
+check('origin: null is accepted', host.originAllowed('null', 'http://127.0.0.1:6641'), true)
+check('origin: desktop page is accepted', host.originAllowed('dsh-app://app', 'http://127.0.0.1:6641'), true)
+check('origin: listener origin is accepted', host.originAllowed('http://127.0.0.1:6641', 'http://127.0.0.1:6641'), true)
+check('origin: foreign http is rejected', host.originAllowed('https://evil.example', 'http://127.0.0.1:6641'), false)
+check('origin: non-http scheme is accepted', host.originAllowed('file:///tmp/x', 'http://127.0.0.1:6641'), true)
 
-// 2. A page reports Session A: a request from B is claimed by a notice.
-await report('page-1', 'session-A')
-let started = await start('session-B')
-const record = latestNotice()
-check('one notice raised', notices.size, 1)
-check('notice title names the tool', record.options.title, '审批请求：request_approval')
-check('notice actions', record.options.actions.map((action) => action.id), ['allow', 'deny', 'card'])
-check('notice timeout', record.options.timeout, 120)
-check('notice carries no sessionId', record.options.sessionId, undefined)
-check('notice body leads with the description', record.options.notice.startsWith('描述：'), true)
-check('notice body carries the reason', record.options.notice.includes('test harness'), true)
-check('allow resolves allowed-once', await answer(started, { action: 'button', buttonId: 'allow', label: 'x' }), 'allowed-once')
+// ---- routes -------------------------------------------------------------
+check('token route answers', typeof TOKEN, 'string')
+check('token route is not empty', TOKEN.length > 10, true)
 
-// 3. Reject button.
-started = await start('session-B')
-check('reject resolves rejected', await answer(started, { action: 'button', buttonId: 'deny', label: 'x' }), 'rejected')
+let result = await postJson('/approval-intercept/presence', { pageId: 'page-1', sessionId: 'session-main', visible: true })
+check('presence accepted', result.status, 200)
+result = await postJson('/approval-intercept/presence', { pageId: 'page-1', sessionId: 'session-main', visible: true }, { 'x-dsh-approval-intercept': 'wrong' })
+check('presence rejects a bad token', result.status, 403)
+result = await postJson('/approval-intercept/presence', { pageId: 'page-1' }, { origin: 'https://evil.example' })
+check('presence rejects a foreign origin', result.status, 403)
 
-// 4. Default-card button: delegate and hand off an open request.
-started = await start('session-B')
-check('card button delegates', await answer(started, { action: 'button', buttonId: 'card', label: 'x' }), 'unavailable')
-const open = (await getJson('/approval-intercept/state')).open
-check('open hand-off targets the Session', open?.sessionId, 'session-B')
-check('open hand-off has a sequence', typeof open?.seq === 'number' && open.seq >= 1, true)
+// a displayed card in session-B, while session-main is the visible Session
+result = await postJson('/approval-intercept/notice', {
+  sessionId: 'session-B',
+  toolName: 'request_approval',
+  reason: '删除临时目录',
+  callId: 'call-1',
+  currentSessionId: 'session-main',
+})
+check('notice created', result.status, 200)
+const firstNoticeId = result.body.id
+const firstNotice = notices.get(firstNoticeId)
+check('notice title names the tool', firstNotice.options.title, '审批请求：request_approval')
+check('notice body leads with the description', firstNotice.options.notice.startsWith('描述：删除临时目录'), true)
+check('notice actions', firstNotice.options.actions.map((action) => action.id), ['allow', 'deny', 'ask'])
+check('notice carries no sessionId', firstNotice.options.sessionId, undefined)
+check('notice footer names the Session', firstNotice.options.sessionTitle, '待审批的会话')
+check('notice timeout', firstNotice.options.timeout, 120)
 
-// 5. Timeout delegates without moving the user's view.
-started = await start('session-B')
-check('timeout delegates', await answer(started, { action: 'timeout' }), 'unavailable')
-check('timeout does not request navigation', (await getJson('/approval-intercept/state')).open?.seq, open.seq)
+result = await postJson('/approval-intercept/notice', {
+  sessionId: 'session-B',
+  toolName: 'request_approval',
+  reason: '删除临时目录',
+  callId: 'call-1',
+  currentSessionId: 'session-main',
+})
+check('duplicate create reuses the notice', result.body.id, firstNoticeId)
+check('only one notice exists', notices.size, 1)
 
-// 6. Body click (opened) delegates and requests navigation.
-started = await start('session-B')
-check('opened delegates', await answer(started, { action: 'opened' }), 'unavailable')
-check('opened requests navigation', (await getJson('/approval-intercept/state')).open?.seq, open.seq + 1)
+result = await getJson(`/approval-intercept/notice?id=${encodeURIComponent(firstNoticeId)}`)
+check('notice state is pending', result.body.state, 'pending')
 
-// 7. Dismiss delegates without moving the user's view.
-started = await start('session-B')
-check('dismiss delegates', await answer(started, { action: 'dismissed' }), 'unavailable')
-check('dismiss does not request navigation', (await getJson('/approval-intercept/state')).open?.seq, open.seq + 1)
+firstNotice.resolve({ noticeId: firstNoticeId, action: 'button', buttonId: 'allow', label: 'x' })
+await settle()
+result = await getJson(`/approval-intercept/notice?id=${encodeURIComponent(firstNoticeId)}`)
+check('allow is polled as allow', result.body.state, 'allow')
 
-// 8. Abort withdraws the notice and answers cancelled.
-const controller = new AbortController()
-started = await start('session-B', { signal: controller.signal })
-check('abort raised a notice first', notices.size, 1)
-controller.abort()
-check('abort resolves cancelled', (await started.outcome).value, 'cancelled')
-check('abort withdrew the notice', notices.size, 0)
+// deny
+result = await postJson('/approval-intercept/notice', { sessionId: 'session-B', toolName: 'request_approval', reason: 'r2', callId: 'call-2' })
+const denyId = result.body.id
+notices.get(denyId).resolve({ noticeId: denyId, action: 'button', buttonId: 'deny', label: 'x' })
+await settle()
+check('deny is polled as deny', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(denyId)}`)).body.state, 'deny')
 
-// 9. Subagent Sessions are left to subagent-access.
-const subagentRequest = requestOf('session-C')
-subagentRequest.agent.session.header.origin = 'subagent'
-check('subagent delegates', await approval.listener(subagentRequest, next), 'unavailable')
+// ask
+result = await postJson('/approval-intercept/notice', { sessionId: 'session-B', toolName: 'request_approval', reason: 'r3', callId: 'call-3', currentSessionId: 'session-main' })
+const askId = result.body.id
+notices.get(askId).resolve({ noticeId: askId, action: 'button', buttonId: 'ask', label: 'x' })
+await settle()
+check('ask is polled as ask', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(askId)}`)).body.state, 'ask')
+check('ask steers the visible Session', steered.length, 1)
+check('ask steers the main Session', steered[0].id, 'session-main')
+check('ask message names the pending Session', steered[0].message.content[0].text.includes('session-B'), true)
+check('ask message is a user-role message', steered[0].message.role, 'user')
+check('ask message keeps the runner source', steered[0].message.source.kind, 'cordis-host-runner')
 
-// 10. Watching the requesting Session returns to the official card.
-await report('page-1', 'session-B')
-check('watched Session delegates', await approval.listener(requestOf('session-B'), next), 'unavailable')
-check('no notice for a watched Session', notices.size, 0)
-
-// 11. A hidden page does not count as watching.
-await report('page-1', 'session-B', false)
-started = await start('session-B')
-check('hidden page intercepts', notices.size, 1)
-check('hidden page deny', await answer(started, { action: 'button', buttonId: 'deny', label: 'x' }), 'rejected')
-
-// 12. The home screen (empty Session id) intercepts: no column shows any Session.
-await report('page-1', '')
-started = await start('session-B')
-check('home screen intercepts', notices.size, 1)
-check('home screen allow', await answer(started, { action: 'button', buttonId: 'allow', label: 'x' }), 'allowed-once')
-
-// 13. An expired page report stops counting: back to delegating.
+// ask target falls back to the raising page when presence is stale
 await new Promise((resolve) => setTimeout(resolve, 5))
 const originalNow = Date.now
-Date.now = () => originalNow() + 60_000
-check('expired presence delegates', await approval.listener(requestOf('session-B'), next), 'unavailable')
+Date.now = () => originalNow() + 120_000
+result = await postJson('/approval-intercept/notice', { sessionId: 'session-B', toolName: 'request_approval', reason: 'r4', callId: 'call-4', currentSessionId: 'session-other' })
+const askFallbackId = result.body.id
+notices.get(askFallbackId).resolve({ noticeId: askFallbackId, action: 'button', buttonId: 'ask', label: 'x' })
+await settle()
+check('ask falls back to the raising page Session', steered[1]?.id, 'session-other')
 Date.now = originalNow
 
-// 14. A bad token is refused.
-{
-  const handler = routes.get('/approval-intercept/presence')
-  const req = Readable.from([Buffer.from(JSON.stringify({ pageId: 'x', sessionId: '' }), 'utf8')])
-  req.method = 'POST'
-  req.headers = { origin: 'http://127.0.0.1:6641', 'x-dsh-approval-intercept': 'wrong' }
-  const res = { status: 0, writeHead(status) { this.status = status; return this }, end() {} }
-  await handler(req, res)
-  check('bad token refused', res.status, 403)
-}
+// timeout
+result = await postJson('/approval-intercept/notice', { sessionId: 'session-B', toolName: 'request_approval', reason: 'r5', callId: 'call-5' })
+const timeoutId = result.body.id
+notices.get(timeoutId).resolve({ noticeId: timeoutId, action: 'timeout' })
+await settle()
+check('timeout is polled as timeout', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(timeoutId)}`)).body.state, 'timeout')
 
-// 15. A foreign Origin is refused.
-{
-  const handler = routes.get('/approval-intercept/presence')
-  const req = Readable.from([Buffer.from(JSON.stringify({ pageId: 'x', sessionId: '' }), 'utf8')])
-  req.method = 'POST'
-  req.headers = { origin: 'https://evil.example', 'x-dsh-approval-intercept': token }
-  const res = { status: 0, writeHead(status) { this.status = status; return this }, end() {} }
-  await handler(req, res)
-  check('foreign origin refused', res.status, 403)
-}
+// dismiss
+result = await postJson('/approval-intercept/notice', { sessionId: 'session-B', toolName: 'request_approval', reason: 'r6', callId: 'call-6' })
+const dismissId = result.body.id
+result = await postJson('/approval-intercept/dismiss', { id: dismissId })
+check('dismiss accepted', result.status, 200)
+check('dismiss withdrew the notice', notices.has(dismissId), false)
+check('dismiss state', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(dismissId)}`)).body.state, 'dismissed')
 
-check('next() was used for every delegation', delegated >= 7, true)
-console.log('\nall checks passed')
+result = await getJson('/approval-intercept/notice?id=missing')
+check('unknown notice is 404', result.status, 404)
+
+// ---- Connection admission ----------------------------------------------
+connectionStub = { requestRejection: () => 401 }
+check('connection rejection guards the token route', (await getJson('/approval-intercept/token')).status, 401)
+check('connection rejection guards a read', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(firstNoticeId)}`)).status, 401)
+connectionStub = { requestRejection: () => 403 }
+check('connection rejection guards a write', (await postJson('/approval-intercept/presence', { pageId: 'p' })).status, 403)
+connectionStub = { requestRejection: () => undefined }
+check('admitted request proceeds', (await getJson('/approval-intercept/token')).status, 200)
+connectionStub = undefined
+
+check('warnings are not raised for normal flow', warnings.length, 0)
+console.log(`\nall ${checks.length} checks passed`)

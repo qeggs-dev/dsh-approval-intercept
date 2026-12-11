@@ -1,0 +1,30 @@
+# 验证
+
+## 离线 harness
+
+```sh
+node scripts/host-harness.mjs     # Host：纯函数、路由、通知状态机、询问投递、浏览器准入
+node scripts/client-harness.mjs   # Client：卡片先显示、延迟通知、三动作、外部回答、主视图切换
+```
+
+两条 harness 都用假 Host / 假 Session UI，不启动 DSH。
+
+- Host harness 覆盖：`noticeBody` / `approvalIdentity` / `approvalQuestionText` / `pickAskTarget` / `originAllowed`；token、presence、notice（创建 / 去重 / 查询 / 撤销）、四类按钮结果、超时、未知通知 404、坏 token、外部 Origin、`connection.requestRejection` 的 401/403/放行。
+- Client harness 用 `node:vm` 载入 `client.js`，以脚本化 fetch 和手动定时器驱动：初始 presence、延迟 900 ms 才申请通知、通知 payload、allow/deny 回写 `pending.answer`、ask/timeout 不回答、主视图卡不发通知、已结算卡不发通知、外部回答撤下通知、切到该会话撤下通知、销毁后定时器清空。
+
+## 实机验收
+
+1. `remove_bundle` → `install_bundle`（Host 换模块代），刷新页面（Client 半）。
+2. 页面停在会话 A；让会话 B 触发一次需要审批的工具调用（B 需要打开过，卡已就绪）。
+3. 约 1 秒内左上角出现 `审批请求：<工具>` 通知卡；卡片仍在 B 的对话列里等待。
+4. 点「允许一次」：B 的卡片消失，工具调用按 `allowed-once` 继续；通知在 A 里消失。
+5. 重复一次点「拒绝」：B 得到 `rejected`。
+6. 点「在当前会话询问」：A 收到一条 user 消息，AI 解释 B 的请求；B 的卡仍在，等用户决定。
+7. 不点通知：120 秒后通知自动消失，B 的卡仍在。
+8. 在 B 的卡上直接回答：A 的通知随即撤下。
+9. 页面切到 B：之后再产生的同会话卡不再发通知。
+
+## 已核对 / 未核对
+
+- 已核对：两条 harness 的退出码与断言数；Host 路由从页面（带浏览器凭据）可用、裸 `curl` 被 401；通知卡在页面里的标题 / 正文 / 三按钮；按钮结果回写到卡片的 `outcome`。
+- 未核对（需要真实多窗口/跨平台）：同一张卡被两个窗口同时持有时的通知去重时机；最小化窗口后的 presence 行为。

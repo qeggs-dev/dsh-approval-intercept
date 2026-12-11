@@ -1,23 +1,21 @@
 /**
  * `@local/approval-intercept` — Host half.
  *
- * The approval seam (`ctx.approval`) offers each ask to the composed answerers.
- * In the desktop profile the terminal answerer is the Web UI's approval card,
- * which is rendered into the Session's own conversation column: when the user
- * is looking at another Session (or none), the card waits in a column nobody is
- * watching and the turn looks stuck.
+ * The official approval card is rendered by the Web UI into the requesting
+ * Session's own conversation column. When that Session is not the one the user
+ * is looking at, the card waits in a column nobody is watching and the turn
+ * looks stuck.
  *
- * This plugin sits in front of that answerer with a `prepend` listener. When
- * the requesting Session is not the one the main Conversation currently shows,
- * it claims the request with a notice card (three buttons: allow once, reject,
- * or hand the decision back to the official card). A timeout, a dismissal, a
- * click that opens the card, or the explicit third button all delegate with
- * `next()`, so the ordinary card still owns the fallback path.
+ * This half never claims the approval request: the official answerer keeps it,
+ * so the card is always displayed first. The Client half watches the Session UI
+ * for a live approval card whose Session is outside the main view and asks this
+ * half for a notice; the notice's allow/reject buttons answer that same card.
  *
- * "Which Session is the main Conversation showing" is reported by the Client
- * half: each page posts the Session whose list row is retained by `mainView`.
- * With no live page reporting, this half keeps the official card instead of
- * guessing, so a page that predates the plugin never loses its approval UI.
+ * The third action ("Ask here") sends the request's short description to the
+ * Session the user is currently viewing, as an ordinary user-role message, so
+ * that Session's AI can explain what the pending request means. Delivery uses
+ * `agent.steer`: it wakes an idle Session and reaches a running one at its next
+ * step boundary, so the question is admitted to context mid-turn too.
  *
  * @module @local/approval-intercept
  */
@@ -28,26 +26,30 @@ import { randomUUID } from 'node:crypto'
 export const name = 'approval-intercept'
 
 /** Host services this package needs. */
-export const inject = ['notice', 'webServer']
+export const inject = ['notice', 'webServer', 'agents']
 
-/** Same-origin token endpoint read by the Client before it may report presence. */
+/** Same-origin token endpoint read by the Client before it may call a write route. */
 const TOKEN_PATH = '/approval-intercept/token'
 /** Presence reports posted by the Client half. */
 const PRESENCE_PATH = '/approval-intercept/presence'
-/** Read-only hand-off telling pages to open a Session. */
-const STATE_PATH = '/approval-intercept/state'
+/** Create one approval notice (POST) and read its outcome (GET). */
+const NOTICE_PATH = '/approval-intercept/notice'
+/** Withdraw one notice whose approval was answered or cancelled elsewhere. */
+const DISMISS_PATH = '/approval-intercept/dismiss'
 
-/** Upper bound on one request body; presence payloads are tiny. */
+/** Upper bound on one request body; payloads are tiny. */
 const MAX_BODY_BYTES = 16 * 1024
 /** How long one page's presence report stays valid without a heartbeat. */
 const PRESENCE_TTL_MS = 30_000
-/** Notice lifetime before the decision goes back to the official card. */
+/** Notice lifetime; after this the card stays the only surface. */
 const NOTICE_TIMEOUT_SECONDS = 120
-/** How long a client may honour one open-the-Session hand-off. */
-const OPEN_REQUEST_TTL_MS = 12_000
+/** How long a resolved notice stays queryable by its Client. */
+const NOTICE_RETAIN_MS = 5 * 60_000
 /** Longest request reason kept in the card body. */
 const MAX_REASON_CHARS = 400
-/** Longest Session title kept in the card title. */
+/** Longest request reason quoted to the asked Session's model. */
+const MAX_QUESTION_REASON_CHARS = 600
+/** Longest Session title kept in the card footer. */
 const MAX_TITLE_CHARS = 120
 
 /**
@@ -115,30 +117,6 @@ function messageOf(error) {
 }
 
 /**
- * Read the requesting Agent's Session identity.
- *
- * @param {object} request - the approval request.
- * @returns {string} the Session id, or an empty string.
- */
-function sessionIdOf(request) {
-  const id = request?.agent?.session?.id
-  return typeof id === 'string' ? id : ''
-}
-
-/**
- * Tell whether the requesting Session is a delegated subagent.
- *
- * Subagent approvals are owned by the `subagent-access` plugin's own notice
- * flow; claiming them here would double-ask the user.
- *
- * @param {object} request - the approval request.
- * @returns {boolean} true for a subagent Session.
- */
-function isSubagent(request) {
-  return request?.agent?.session?.header?.origin === 'subagent'
-}
-
-/**
  * Read a Session title out of one projection-values record.
  *
  * @param {unknown} values - projection values keyed by projection name.
@@ -158,13 +136,10 @@ function titleFromValues(values) {
 }
 
 /**
- * Render the notice body for one intercepted request.
+ * Render the notice body for one displayed approval card.
  *
  * The card caps its body at about six lines and scrolls beyond that, so the
- * body leads with the requester's own description; the tool name sits in the
- * card title and the Session in its footer. A long bilingual preamble used to
- * push the description below the visible fold, which read as if the card had
- * no description at all.
+ * body leads with the requester's own description.
  *
  * @param {{ reason: string }} spec - request facts.
  * @returns {string} the card body.
@@ -173,71 +148,157 @@ export function noticeBody(spec) {
   const reason = spec.reason === '' ? '（请求没有说明原因）' : spec.reason
   return [
     `描述：${reason}`,
-    '点「默认卡片」交回官方审批卡片；超时也会退回。',
+    '点「在当前会话询问」可以让当前会话的 AI 解释这次请求。',
   ].join('\n')
 }
 
 /**
- * Apply the plugin: presence transport, then the answering listener.
+ * Stable identity of one approval request, used to deduplicate notices raised
+ * by several pages that all hold the same pending card.
  *
- * @param {import('@deepseek-ai/cordis').Context} ctx - Host context with the notice and web-server services.
+ * @param {{ sessionId: string, callId?: string, toolName: string, reason?: string }} spec - request facts.
+ * @returns {string} the identity string.
+ */
+export function approvalIdentity(spec) {
+  return [spec.sessionId, spec.callId ?? '', spec.toolName, spec.reason ?? ''].join('\u0000')
+}
+
+/**
+ * Render the question sent into the Session the user is viewing.
+ *
+ * Model-facing text is English; the user's own description is quoted verbatim.
+ *
+ * @param {{ sessionId: string, sessionTitle: string, toolName: string, reason: string }} spec - request facts.
+ * @returns {string} the message text.
+ */
+export function approvalQuestionText(spec) {
+  const reason = spec.reason === '' ? 'the requester stated no reason' : clip(spec.reason, MAX_QUESTION_REASON_CHARS)
+  const title = spec.sessionTitle === '' || spec.sessionTitle === spec.sessionId
+    ? spec.sessionId
+    : `"${spec.sessionTitle}" (${spec.sessionId})`
+  return [
+    '<approval_question>',
+    'The user is looking at this Session and asked you about a pending approval in another Session.',
+    `Pending Session: ${title}`,
+    `Tool: ${spec.toolName}`,
+    `Request reason: ${reason}`,
+    'The user is unsure what this request means. Explain what the request would do, why that Session is asking for it, the likely impact or risk, and how the user should decide. The user answers it themselves in that Session; do not claim it was approved or rejected.',
+    '</approval_question>',
+  ].join('\n')
+}
+
+/**
+ * Choose the Session that should receive the question.
+ *
+ * The most recently visible page's main Session wins; without a live page the
+ * raising page's own current Session is the fallback. Empty ids are ignored.
+ *
+ * @param {Iterable<{ sessionId: string, visible: boolean, at: number }>} records - presence records.
+ * @param {string} fallbackSessionId - the raising page's main Session, if any.
+ * @param {number} now - current epoch milliseconds.
+ * @param {number} ttl - presence validity window.
+ * @returns {string} the target Session id, or an empty string.
+ */
+export function pickAskTarget(records, fallbackSessionId, now, ttl = PRESENCE_TTL_MS) {
+  let best = ''
+  let bestAt = Number.NEGATIVE_INFINITY
+  for (const record of records) {
+    if (record.visible !== true) continue
+    if (record.sessionId === '') continue
+    if (now - record.at > ttl) continue
+    if (record.at > bestAt) {
+      bestAt = record.at
+      best = record.sessionId
+    }
+  }
+  if (best !== '') return best
+  return typeof fallbackSessionId === 'string' ? fallbackSessionId.trim() : ''
+}
+
+/**
+ * Accept an Origin the desktop page, this listener, or a non-http scheme names.
+ *
+ * @param {string | undefined} origin - the request Origin header.
+ * @param {string | undefined} webOrigin - the listener's own origin.
+ * @returns {boolean} whether the request may proceed.
+ */
+export function originAllowed(origin, webOrigin) {
+  if (origin === undefined || origin === '') return true
+  if (origin === 'null') return true
+  if (origin === 'dsh-app://app') return true
+  if (webOrigin !== undefined && origin === webOrigin) return true
+  try {
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true
+  } catch {
+    return false
+  }
+  return false
+}
+
+/**
+ * Apply the plugin: presence transport, notice lifecycle, and the ask action.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context with the notice, web-server, and agent services.
  */
 export function apply(ctx) {
   const token = randomUUID()
-  const origin = ctx.webServer.getOrigin()
+  const webOrigin = ctx.webServer.getOrigin()
 
   /** pageId → { sessionId, visible, at }; a page that stopped reporting expires. */
   const presence = new Map()
-  /** Last "open this Session" hand-off polled by the pages. */
-  let openRequest = null
-  let openSequence = 0
+  /** notice id → { state, key, details, at }. */
+  const notices = new Map()
+  /** approval identity → pending notice id. */
+  const byKey = new Map()
 
   /**
-   * Accept only requests that come from this application page.
+   * Ask the deployment's browser admission whether this request may proceed.
    *
    * @param {import('node:http').IncomingMessage} req - the request.
-   * @returns {boolean} whether the Origin header is acceptable.
+   * @param {import('node:http').ServerResponse} res - the response.
+   * @returns {boolean} whether the response was already written.
    */
-  function originAllowed(req) {
-    const requestOrigin = req.headers.origin
-    return requestOrigin === undefined || requestOrigin === origin || requestOrigin === 'dsh-app://app'
-  }
-
-  /**
-   * Drop presence records whose heartbeat stopped.
-   */
-  function prunePresence() {
-    const now = Date.now()
-    for (const [pageId, record] of presence) {
-      if (now - record.at > PRESENCE_TTL_MS) presence.delete(pageId)
+  function denyUnadmitted(req, res) {
+    const connection = ctx.get('connection')
+    if (connection === undefined || typeof connection.requestRejection !== 'function') return false
+    let rejection
+    try {
+      rejection = connection.requestRejection(req)
+    } catch {
+      rejection = 403
     }
+    if (rejection === undefined) return false
+    sendJson(res, rejection, { error: 'forbidden' })
+    return true
   }
 
   /**
-   * Answer whether the user is looking at one Session right now.
+   * Require the process token minted for this page on a write route.
    *
-   * With no live page reporting, the official card is kept: a page that
-   * predates this plugin must not lose its approval UI.
-   *
-   * @param {string} sessionId - the requesting Session.
-   * @returns {boolean} true when the official card should answer.
+   * @param {import('node:http').IncomingMessage} req - the request.
+   * @param {import('node:http').ServerResponse} res - the response.
+   * @param {boolean} write - whether this route changes Host state.
+   * @returns {boolean} whether the response was already written.
    */
-  function isWatched(sessionId) {
-    const now = Date.now()
-    let livePages = 0
-    for (const [pageId, record] of presence) {
-      if (now - record.at > PRESENCE_TTL_MS) {
-        presence.delete(pageId)
-        continue
-      }
-      livePages += 1
-      if (record.sessionId === sessionId && record.visible === true) return true
+  function denyUnshared(req, res, write) {
+    if (denyUnadmitted(req, res)) return true
+    const hasConnection = ctx.get('connection') !== undefined
+    // Without the Connection service the route keeps its own checks: Origin for
+    // every route, plus the per-process token for writes.
+    if (!hasConnection && !originAllowed(req.headers.origin, webOrigin)) {
+      sendJson(res, 403, { error: 'forbidden' })
+      return true
     }
-    return livePages === 0
+    if (write && req.headers['x-dsh-approval-intercept'] !== token) {
+      sendJson(res, 403, { error: 'forbidden' })
+      return true
+    }
+    return false
   }
 
   /**
-   * Best-effort Session title for the card; falls back to the id.
+   * Best-effort Session title for the notice footer; falls back to the id.
    *
    * @param {string} sessionId - the requesting Session.
    * @returns {Promise<string>} a short label.
@@ -258,111 +319,132 @@ export function apply(ctx) {
   }
 
   /**
-   * Ask one page to switch to a Session on the next poll.
+   * Deliver the question into the Session the user is viewing.
    *
-   * @param {string} sessionId - the Session to open.
+   * @param {{ sessionId: string, sessionTitle: string, toolName: string, reason: string, currentSessionId: string }} details - request facts.
+   * @returns {Promise<void>}
    */
-  function requestOpen(sessionId) {
-    openSequence += 1
-    openRequest = { seq: openSequence, sessionId, ts: Date.now() }
-  }
-
-  /**
-   * Wait for one notice to settle, withdrawing it when the request is aborted.
-   *
-   * @param {{ id: string, result: Promise<object> }} handle - the notice handle.
-   * @param {AbortSignal | undefined} signal - the approval request's cancellation.
-   * @returns {Promise<object>} the settled result.
-   */
-  function waitFor(handle, signal) {
-    return new Promise((resolve) => {
-      let settled = false
-      const finish = (value) => {
-        if (settled) return
-        settled = true
-        try {
-          signal?.removeEventListener('abort', onAbort)
-        } catch {
-          // A signal without listener support changes nothing.
-        }
-        resolve(value)
-      }
-      const onAbort = () => {
-        try {
-          ctx.notice.dismiss(handle.id)
-        } catch {
-          // A card already resolved by the user needs no dismissal.
-        }
-        finish({ action: 'cancelled', reason: 'aborted' })
-      }
-      handle.result.then(finish, () => finish({ action: 'cancelled' }))
-      if (signal?.aborted === true) {
-        onAbort()
-        return
-      }
+  async function askCurrentSession(details) {
+    const target = pickAskTarget(presence.values(), details.currentSessionId, Date.now())
+    if (target === '') {
+      ctx.logger?.warn?.('approval-intercept: ask skipped: no current Session is visible')
+      return
+    }
+    const message = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: approvalQuestionText(details) }],
+      // A non-user source keeps the row honest: this is a plugin-delivered
+      // question triggered by the user's click, not text the user typed.
+      source: { kind: 'cordis-host-runner' },
+    }
+    const agent = ctx.agents.get(target)
+    if (agent !== undefined) {
       try {
-        signal?.addEventListener('abort', onAbort, { once: true })
-      } catch {
-        // Without listener support the request simply cannot be withdrawn.
+        agent.steer(message)
+        return
+      } catch (error) {
+        ctx.logger?.warn?.(`approval-intercept: steer into ${target} failed: ${messageOf(error)}`)
       }
-    })
+    }
+    const controller = ctx.get('sessionController')
+    if (controller !== undefined && typeof controller.prompt === 'function') {
+      try {
+        await controller.prompt({
+          requestId: randomUUID(),
+          sessionId: target,
+          mode: 'queue',
+          content: message.content,
+        })
+      } catch (error) {
+        ctx.logger?.warn?.(`approval-intercept: prompt into ${target} failed: ${messageOf(error)}`)
+      }
+    }
   }
 
   /**
-   * Ask the user through a notice card and translate the answer.
+   * Translate one settled notice result into the Client's polled state.
    *
-   * @param {object} request - the approval request being claimed.
-   * @param {string} sessionId - its Session identity.
-   * @param {() => Promise<string>} next - the rest of the answerer chain.
-   * @returns {Promise<string>} the closed approval outcome.
+   * @param {string} id - notice id.
+   * @param {object} outcome - the settled result.
    */
-  async function decide(request, sessionId, next) {
-    const signal = request?.signal
-    if (signal?.aborted === true) return 'cancelled'
-    const label = await labelOf(sessionId)
-    const toolName = clip(request?.toolName, 120) || 'unknown'
-    let handle
-    try {
-      handle = ctx.notice.create({
-        // The tool is the one fact that must stay visible: the title is a single
-        // ellipsised line, while the body scrolls.
-        title: `审批请求：${toolName}`,
-        notice: noticeBody({ reason: clip(request?.reason, MAX_REASON_CHARS) }),
-        color: 'WARN',
-        timeout: NOTICE_TIMEOUT_SECONDS,
-        // A display label only: no `sessionId`, because a notice bound to a
-        // Session also injects a follow-up message into that Session on every
-        // reaction, and deciding an approval must not queue a new turn.
-        sessionTitle: label,
-        actions: [
-          { id: 'allow', label: '允许一次 · Allow once', variant: 'primary' },
-          { id: 'deny', label: '拒绝 · Reject', variant: 'danger' },
-          { id: 'card', label: '默认卡片 · Default card' },
-        ],
-      })
-    } catch (error) {
-      ctx.logger?.warn?.(`approval-intercept: could not raise an approval notice: ${messageOf(error)}`)
-      return next()
+  function settle(id, outcome) {
+    const record = notices.get(id)
+    if (record === undefined) return
+    if (byKey.get(record.key) === id) byKey.delete(record.key)
+    const action = outcome?.action
+    if (action === 'button') {
+      if (outcome.buttonId === 'allow') record.state = 'allow'
+      else if (outcome.buttonId === 'deny') record.state = 'deny'
+      else if (outcome.buttonId === 'ask') {
+        record.state = 'ask'
+        void askCurrentSession(record.details)
+      } else record.state = 'dismissed'
+      return
     }
+    if (action === 'timeout') record.state = 'timeout'
+    else if (action === 'dismissed') record.state = 'dismissed'
+    else record.state = 'cancelled'
+  }
 
-    const outcome = await waitFor(handle, signal)
-    if (signal?.aborted === true) return 'cancelled'
-    if (outcome.action === 'button') {
-      if (outcome.buttonId === 'allow') return 'allowed-once'
-      if (outcome.buttonId === 'deny') return 'rejected'
-      // 'card' falls through: the official card takes the decision, and the
-      // user asked for it, so that Session becomes the one on screen.
-      requestOpen(sessionId)
-      return next()
+  /**
+   * Create one notice for a displayed approval card, or reuse the live one.
+   *
+   * @param {{ sessionId: string, toolName: string, callId?: string, reason?: string, currentSessionId?: string }} input - request facts.
+   * @returns {Promise<string>} the notice id.
+   */
+  async function createNotice(input) {
+    const reason = clip(input.reason, MAX_REASON_CHARS)
+    const key = approvalIdentity({
+      sessionId: input.sessionId,
+      toolName: input.toolName,
+      callId: input.callId,
+      reason,
+    })
+    const existing = byKey.get(key)
+    if (existing !== undefined) {
+      const record = notices.get(existing)
+      if (record !== undefined && record.state === 'pending') return existing
+      byKey.delete(key)
     }
-    if (outcome.action === 'opened') {
-      // A body click is the user asking to go to that Session.
-      requestOpen(sessionId)
-      return next()
+    const label = await labelOf(input.sessionId)
+    const details = {
+      sessionId: input.sessionId,
+      sessionTitle: label,
+      toolName: input.toolName,
+      reason,
+      currentSessionId: typeof input.currentSessionId === 'string' ? input.currentSessionId.trim() : '',
     }
-    // Timeout, dismissal, or eviction: hand the decision back without moving
-    // the user's view; an ignored card is not a navigation request.
-    return next()
+    const handle = ctx.notice.create({
+      // The tool is the one fact that must stay visible: the title is a single
+      // ellipsised line, while the body scrolls.
+      title: `审批请求：${clip(input.toolName, 120) || 'unknown'}`,
+      notice: noticeBody({ reason }),
+      color: 'WARN',
+      timeout: NOTICE_TIMEOUT_SECONDS,
+      // A display label only: no `sessionId`, because a notice bound to a
+      // Session also injects a follow-up message into that Session on every
+      // reaction, and this notice is a companion to the card, not a decision.
+      sessionTitle: label,
+      actions: [
+        { id: 'allow', label: '允许一次 · Allow once', variant: 'primary' },
+        { id: 'deny', label: '拒绝 · Reject', variant: 'danger' },
+        { id: 'ask', label: '在当前会话询问 · Ask here' },
+      ],
+    })
+    const record = { state: 'pending', key, details, at: Date.now() }
+    notices.set(handle.id, record)
+    byKey.set(key, handle.id)
+    const timer = setTimeout(() => {
+      notices.delete(handle.id)
+      if (byKey.get(key) === handle.id) byKey.delete(key)
+    }, NOTICE_RETAIN_MS)
+    timer.unref?.()
+    handle.result.then(
+      (outcome) => settle(handle.id, outcome),
+      () => settle(handle.id, { action: 'cancelled' }),
+    )
+    return handle.id
   }
 
   const route = (path, handler) => ctx.effect(
@@ -375,6 +457,7 @@ export function apply(ctx) {
       res.writeHead(405).end()
       return
     }
+    if (denyUnshared(req, res, false)) return
     sendJson(res, 200, { token })
   })
 
@@ -383,14 +466,7 @@ export function apply(ctx) {
       res.writeHead(405).end()
       return
     }
-    if (!originAllowed(req)) {
-      res.writeHead(403).end()
-      return
-    }
-    if (req.headers['x-dsh-approval-intercept'] !== token) {
-      res.writeHead(403).end()
-      return
-    }
+    if (denyUnshared(req, res, true)) return
     let parsed
     try {
       const body = await readBody(req)
@@ -406,32 +482,82 @@ export function apply(ctx) {
     }
     const sessionId = typeof parsed?.sessionId === 'string' ? parsed.sessionId.trim() : ''
     presence.set(pageId, { sessionId, visible: parsed?.visible !== false, at: Date.now() })
-    prunePresence()
     sendJson(res, 200, { ok: true })
   })
 
-  route(STATE_PATH, (req, res) => {
-    if (req.method !== 'GET') {
+  route(NOTICE_PATH, async (req, res) => {
+    if (req.method === 'GET') {
+      if (denyUnshared(req, res, false)) return
+      const id = new URL(req.url ?? '/', 'http://domain.invalid').searchParams.get('id') ?? ''
+      const record = notices.get(id)
+      if (record === undefined) {
+        sendJson(res, 404, { error: 'unknown notice' })
+        return
+      }
+      sendJson(res, 200, { state: record.state })
+      return
+    }
+    if (req.method !== 'POST') {
       res.writeHead(405).end()
       return
     }
-    const fresh = openRequest !== null && Date.now() - openRequest.ts <= OPEN_REQUEST_TTL_MS
-    sendJson(res, 200, { open: fresh ? openRequest : null })
+    if (denyUnshared(req, res, true)) return
+    let parsed
+    try {
+      const body = await readBody(req)
+      parsed = JSON.parse(body.length === 0 ? '{}' : body)
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'request body is not valid JSON' })
+      return
+    }
+    const sessionId = typeof parsed?.sessionId === 'string' ? parsed.sessionId.trim() : ''
+    const toolName = typeof parsed?.toolName === 'string' ? parsed.toolName.trim() : ''
+    if (sessionId === '' || toolName === '') {
+      sendJson(res, 400, { ok: false, error: 'sessionId and toolName are required' })
+      return
+    }
+    try {
+      const id = await createNotice({
+        sessionId,
+        toolName,
+        callId: typeof parsed?.callId === 'string' ? parsed.callId : undefined,
+        reason: typeof parsed?.reason === 'string' ? parsed.reason : '',
+        currentSessionId: typeof parsed?.currentSessionId === 'string' ? parsed.currentSessionId : '',
+      })
+      sendJson(res, 200, { id })
+    } catch (error) {
+      ctx.logger?.warn?.(`approval-intercept: could not raise a notice: ${messageOf(error)}`)
+      sendJson(res, 500, { ok: false, error: 'could not raise a notice' })
+    }
   })
 
-  ctx.on('approval/request', async (request, next) => {
-    let sessionId = ''
+  route(DISMISS_PATH, async (req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(405).end()
+      return
+    }
+    if (denyUnshared(req, res, true)) return
+    let parsed
     try {
-      sessionId = sessionIdOf(request)
+      const body = await readBody(req)
+      parsed = JSON.parse(body.length === 0 ? '{}' : body)
     } catch {
-      return next()
+      sendJson(res, 400, { ok: false, error: 'request body is not valid JSON' })
+      return
     }
-    if (sessionId === '' || isSubagent(request) || isWatched(sessionId)) return next()
+    const id = typeof parsed?.id === 'string' ? parsed.id : ''
+    const record = notices.get(id)
+    if (record === undefined) {
+      sendJson(res, 404, { error: 'unknown notice' })
+      return
+    }
+    if (byKey.get(record.key) === id) byKey.delete(record.key)
+    if (record.state === 'pending') record.state = 'dismissed'
     try {
-      return await decide(request, sessionId, next)
-    } catch (error) {
-      ctx.logger?.warn?.(`approval-intercept: ${messageOf(error)}; falling back to the official card`)
-      return next()
+      ctx.notice.dismiss(id)
+    } catch {
+      // A notice already resolved by one of its buttons needs no dismissal.
     }
-  }, { prepend: true })
+    sendJson(res, 200, { ok: true })
+  })
 }

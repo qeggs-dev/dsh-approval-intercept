@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval intercept",
-    "description": "When an approval comes from a Session the main Conversation is not showing, this raises a notice card with allow once, reject, and fall back to the official approval card. Timeout and dismissal also hand the decision back to the official card."
+    "description": "Lets the official approval card display first, then adds a companion notice for a card whose Session is outside the main view: allow once, reject, or ask the Session you are viewing to explain the request."
   }
 }

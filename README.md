@@ -1,43 +1,46 @@
 # Approval intercept
 
-审批拦截：当审批来自「主对话当前没有显示的会话」时，把决定搬到一张通知卡片上，而不是把官方审批卡片塞进一个没人看的会话列。
+先让官方审批卡显示，再为「不在主视图里的会话」补一张通知卡；通知卡可以直接允许 / 拒绝那张卡，也可以把这次请求交给当前会话的 AI 解释。
 
-## 为什么
+## 特性
 
-官方审批卡片渲染在**发起审批的那个会话**的对话列里。用户正在看别的会话（或首页）时，卡片会安静地等在后台会话里，看起来像卡住了；如果那个会话根本没在页面里打开，请求会直接按 `unavailable` 失败关闭。
+- **不抢卡**：审批请求始终由官方审批器持有，官方审批卡先显示；通知只是伴随提醒，卡本身随时可以直接回答。
+- **只提醒看不见的卡**：待审批的会话不是主对话正在显示的那个时，才发通知；主视图里的审批不会重复打扰。
+- **三种动作**：允许一次、拒绝、在当前会话询问。
+  - 允许 / 拒绝通过 `PendingApproval.answer()` 回给同一张卡，不产生额外的用户消息。
+  - 「在当前会话询问」向**你正在看的会话**注入一条 user 角色消息（文本英文，模型可见），让该会话的 AI 解释这次请求要做什么、有什么影响；空闲会话会被唤醒，运行中的会话在下一个 step 边界收到（`agent.steer`）。
+- **如实收尾**：超时、左划忽略、卡片在别处被回答时，通知自动撤下；不会替你决定，也不会移动你的视图。
 
-## 行为
+## 安装
 
-1. Host 半在审批应答链最前面注册 `approval/request` 监听（`prepend`）。
-2. Client 半把「主对话当前显示的会话」报给 Host（会话列表里 `retainedBy.mainView > 0` 的那一行），每 10 秒心跳一次。
-3. 请求来自其它会话时，Host 抢下这次审批，创建通知卡片：
-   - **允许一次** → `allowed-once`
-   - **拒绝** → `rejected`
-   - **默认卡片** → 交回官方答案链（`next()`）
-   - 超时（120 秒）、左划忽略、点击卡片、被新卡片挤掉 → 同样交回官方答案链
-   - 卡片正文第一行就是请求自己的描述（`描述：…`）；工具名放在标题、会话名与 id 放在页脚。通知卡的正文大约 6 行后变成内部滚动，把长说明放前面会把描述挤到看不见。
-4. 点「默认卡片」或点卡片本身时，Host 发一个「打开这个会话」的交接；客户端在 2 秒内轮询到并切到该会话，官方卡片随即出现在可见的对话列里。超时或左划忽略只把决定交回官方答案链，**不移动你的视图**。
-5. 子代理会话（`origin: 'subagent'`）不拦截：那里由 `subagent-access` 的通知流程负责。
-6. 没有任何页面在报存在（例如装上插件前就打开的旧页面）时，一律交回官方卡片——宁可退回默认行为，也不越权替用户猜。
+1. **Plugins → Add plugin**，选择本目录或 `dist/*.tgz`。
+2. 确认 **审批拦截** 行已启用。
+3. **刷新页面一次**：Client 半不属于已经打开的页面。
+4. 改过 Host 代码后，`remove_bundle` → `install_bundle` 会换模块代（或重启 DSH）。
 
-## 安装与刷新
+## 快速开始
 
-- **Plugins → Add plugin**，选择本目录或 `dist/*.tgz`。
-- 装好后**刷新一次页面**：Client 半不属于已经打开的那个页面；没有 Client 上报前，Host 会一直走官方卡片（透明降级）。
+保持页面停在会话 A，让会话 B 触发一次审批（B 需要已经打开过、审批卡已被 UI 接手）。几秒内左上角出现「审批请求：<工具>」通知卡：
 
-## 边界
+- **允许一次**：会话 B 的那张卡被批准一次。
+- **拒绝**：会话 B 的那张卡被拒绝。
+- **在当前会话询问**：会话 A 收到一条消息，AI 解释这次请求。
 
-- 「主对话」只认 `mainView`。右侧栏里打开的子代理会话、侧栏里保留的后台标签不算「正在看」，所以那些会话的审批仍会变成通知卡片（这也是有意的：不确定时宁可多弹一张可操作的通知）。
-- 通知卡片不写进会话日志（`sessionId` 不传给通知服务），所以按钮点击不会给会话注入消息、也不会唤醒会话；卡片标题栏里的会话名只是显示用的 `sessionTitle`。
-- 审批策略为 `never` 时服务在派发前就拒绝，本插件不会参与。
-- 会话标题是尽力读取的投影；取不到时显示会话 id。
+## 文档
 
-## 本地验证
+- [行为](docs/behavior.md)：卡片先显示、通知时机、三个动作、presence 与询问目标。
+- [边界](docs/boundaries.md)：未打开会话、主视图判定、子代理、多窗口、超时与刷新。
+- [验证](docs/verification.md)：两条离线 harness 与实机验收步骤。
 
-`node scripts/host-harness.mjs` 用假 Host 跑一遍 Host 半的全部分支：无页面上报、其它会话拦截、允许 / 拒绝 / 默认卡片、超时、忽略、请求中止、子代理跳过、被监视会话放行、隐藏页面、首页、presence 过期、坏 token、外部 Origin。
+## 环境
+
+- DSH 0.2.x（Host 与 Web UI），依赖宿主提供的 `notice`、`webServer`、`agents` 服务。
+- 可选 `connection` 服务用于浏览器准入；缺失时退回 Origin + 进程令牌。
 
 ## English
 
-Approvals in the desktop profile are answered by the Web UI card rendered into the requesting Session's own conversation column. When the user is looking at another Session, that card waits where nobody sees it.
+The official approval card renders first; this plugin adds a companion notice only when that card belongs to a Session outside the main view. The notice can allow once, reject, or ask the Session you are viewing to explain the request (a user-role message delivered with `agent.steer`, so a running Session receives it at its next step).
 
-This plugin claims `approval/request` (prepended) when the requesting Session is not the one retained by `mainView` in any visible page, and asks through a notice card with three actions: allow once, reject, and hand the decision back to the official card. Timeout (120 s), swipe-dismiss, a body click, or the explicit third button all delegate with `next()`; the Host also asks the pages to switch to that Session so the official card lands in a visible column. Subagent Sessions are left to `subagent-access`. With no live page reporting (a page that predates the plugin), every request is delegated — the default UI is never silently lost.
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
