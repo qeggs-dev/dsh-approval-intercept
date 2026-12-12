@@ -13,10 +13,13 @@
 
 ## 安装
 
-1. **Plugins → Add plugin**，选择本目录或 `dist/*.tgz`。
-2. 确认 **审批拦截** 行已启用。
-3. **刷新页面一次**：Client 半不属于已经打开的页面。
-4. 改过 Host 代码后，`remove_bundle` → `install_bundle` 会换模块代（或重启 DSH）。
+1. 取得插件目录（二选一）：
+   - `git clone https://github.com/qeggs-dev/dsh-approval-intercept.git`
+   - 或解压 `dist/local-approval-intercept-1.1.0.tgz` 得到 `package/`
+2. **Plugins → Add plugin**，选择该目录。
+3. 确认 **审批拦截** 行已启用。
+4. **刷新页面一次**：Client 半不属于已经打开的页面。
+5. 改过 Host 代码后，`remove_bundle` → `install_bundle` 会换模块代（或重启 DSH）。
 
 ## 快速开始
 

@@ -6,6 +6,10 @@
   "description": "Lets the official approval card display first, then raises a companion notice for approvals whose Session is outside the main view; the notice can also ask the Session you are viewing to explain the request.",
   "author": "Qeggs",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qeggs-dev/dsh-approval-intercept.git"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",

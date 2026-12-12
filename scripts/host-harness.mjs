@@ -19,7 +19,7 @@ let connectionStub
 const ctx = {
   logger: { warn: (message) => warnings.push(String(message)) },
   webServer: {
-    getOrigin: () => 'http://127.0.0.1:6641',
+    getOrigin: () => 'http://127.0.0.1:1234',
     register({ path, handler }) {
       routes.set(path, handler)
       return () => routes.delete(path)
@@ -133,12 +133,12 @@ check('ask target falls back to the raising page',
 check('ask target rejects an empty choice',
   host.pickAskTarget([{ sessionId: '', visible: true, at: 9 }], '', 1000, 30_000), '')
 
-check('origin: missing is accepted', host.originAllowed(undefined, 'http://127.0.0.1:6641'), true)
-check('origin: null is accepted', host.originAllowed('null', 'http://127.0.0.1:6641'), true)
-check('origin: desktop page is accepted', host.originAllowed('dsh-app://app', 'http://127.0.0.1:6641'), true)
-check('origin: listener origin is accepted', host.originAllowed('http://127.0.0.1:6641', 'http://127.0.0.1:6641'), true)
-check('origin: foreign http is rejected', host.originAllowed('https://evil.example', 'http://127.0.0.1:6641'), false)
-check('origin: non-http scheme is accepted', host.originAllowed('file:///tmp/x', 'http://127.0.0.1:6641'), true)
+check('origin: missing is accepted', host.originAllowed(undefined, 'http://127.0.0.1:1234'), true)
+check('origin: null is accepted', host.originAllowed('null', 'http://127.0.0.1:1234'), true)
+check('origin: desktop page is accepted', host.originAllowed('dsh-app://app', 'http://127.0.0.1:1234'), true)
+check('origin: listener origin is accepted', host.originAllowed('http://127.0.0.1:1234', 'http://127.0.0.1:1234'), true)
+check('origin: foreign http is rejected', host.originAllowed('https://evil.example', 'http://127.0.0.1:1234'), false)
+check('origin: non-http scheme is accepted', host.originAllowed('file:///tmp/x', 'http://127.0.0.1:1234'), true)
 
 // ---- routes -------------------------------------------------------------
 check('token route answers', typeof TOKEN, 'string')
