@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         // Diagnostic surface: readable from the page console, no behaviour.
         if (typeof window !== 'undefined') {
-          window.__APPROVAL_INTERCEPT__ = { version: '1.1.4', applied: true, status: false, error: '' }
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.5', applied: true, status: false, error: '' }
         }
         const pageId = makePageId()
         let token = ''
