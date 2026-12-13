@@ -15,7 +15,7 @@
 
 1. 取得插件目录（二选一）：
    - `git clone https://github.com/qeggs-dev/dsh-approval-intercept.git`
-   - 或解压 `dist/local-approval-intercept-1.1.1.tgz` 得到 `package/`
+   - 或解压 `dist/local-approval-intercept-1.1.2.tgz` 得到 `package/`
 2. **Plugins → Add plugin**，选择该目录。
 3. 确认 **审批拦截** 行已启用。
 4. **刷新页面一次**：Client 半不属于已经打开的页面。
@@ -38,7 +38,7 @@
 ## 环境
 
 - DSH 0.2.x（Host 与 Web UI），依赖宿主提供的 `notice`、`webServer`、`agents` 服务。
-- 浏览器准入同时兼容 0.2.x 的 `connection.requestRejection(request)` 与 0.3.x 的 `connection.admit(request)`（后者返回 `{ rejection }` 或 `{ peer }`）；两者都不存在时退回 Origin + 进程令牌，服务存在但两个 API 都没有时直接 503。
+- 浏览器准入按版本分流：0.2.x 在插件内调用 `connection.requestRejection(request)`；0.3.x 的 `webServer` 在分发前要求 Peer（默认 `auth: 'required'`），插件不再二次调用连接准入（对桌面页 `dsh-app://app` 重跑信任栅栏会 403）。没有 Connection 服务时退回 Origin + 进程令牌。
 
 ## English
 

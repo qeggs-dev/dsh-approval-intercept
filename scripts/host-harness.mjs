@@ -235,33 +235,23 @@ check('dismiss state', (await getJson(`/approval-intercept/notice?id=${encodeURI
 result = await getJson('/approval-intercept/notice?id=missing')
 check('unknown notice is 404', result.status, 404)
 
-// ---- Connection admission (0.2.x requestRejection and 0.3.x admit) ------
+// ---- Connection admission ----------------------------------------------
 connectionStub = { requestRejection: () => 401 }
 check('legacy requestRejection guards the token route', (await getJson('/approval-intercept/token')).status, 401)
 check('legacy requestRejection guards a read', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(firstNoticeId)}`)).status, 401)
 connectionStub = { requestRejection: () => 403 }
 check('legacy requestRejection guards a write', (await postJson('/approval-intercept/presence', { pageId: 'p' })).status, 403)
+connectionStub = { requestRejection: () => undefined }
+check('legacy admitted request proceeds', (await getJson('/approval-intercept/token')).status, 200)
 
-connectionStub = { admit: () => ({ rejection: 401 }) }
-check('admit rejection guards the token route', (await getJson('/approval-intercept/token')).status, 401)
-check('admit rejection guards a read', (await getJson(`/approval-intercept/notice?id=${encodeURIComponent(firstNoticeId)}`)).status, 401)
-connectionStub = { admit: () => ({ rejection: 503 }) }
-check('admit 503 is forwarded', (await getJson('/approval-intercept/token')).status, 503)
-
-connectionStub = { admit: () => ({ peer: { id: 'owner' } }) }
-check('admit peer admits the token route', (await getJson('/approval-intercept/token')).status, 200)
-check('admit peer does not bypass the write token',
+// 0.3.x: the webServer authorizes before dispatch; the plugin must not call
+// connection.admit again, or the desktop page's dsh-app:// Origin is refused.
+let admitCalls = 0
+connectionStub = { admit: () => { admitCalls += 1; return { rejection: 401 } } }
+check('0.3.x webserver admission is not repeated by the plugin', (await getJson('/approval-intercept/token')).status, 200)
+check('0.3.x admit is never called', admitCalls, 0)
+check('0.3.x still requires the write token',
   (await postJson('/approval-intercept/presence', { pageId: 'p' }, { 'x-dsh-approval-intercept': '' })).status, 403)
-
-connectionStub = { admit: () => ({ peer: { id: 'owner' } }), requestRejection: () => 403 }
-check('admit takes precedence over requestRejection', (await getJson('/approval-intercept/token')).status, 200)
-
-connectionStub = { admit: () => { throw new Error('admission exploded') } }
-check('throwing admit fails closed with 403', (await getJson('/approval-intercept/token')).status, 403)
-connectionStub = { admit: () => null }
-check('malformed admit result fails closed with 403', (await getJson('/approval-intercept/token')).status, 403)
-connectionStub = {}
-check('service with neither admission API fails closed with 503', (await getJson('/approval-intercept/token')).status, 503)
 
 connectionStub = undefined
 check('no Connection service falls back to the local checks', (await getJson('/approval-intercept/token')).status, 200)

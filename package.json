@@ -1,6 +1,6 @@
 {
   "name": "@local/approval-intercept",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "description": "Lets the official approval card display first, then raises a companion notice for approvals whose Session is outside the main view; the notice can also ask the Session you are viewing to explain the request.",

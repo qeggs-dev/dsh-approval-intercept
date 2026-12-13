@@ -253,40 +253,18 @@ export function apply(ctx) {
   const byKey = new Map()
 
   /**
-   * Resolve the deployment's browser admission for one request.
+   * Apply the deployment's admission before a route handler runs.
    *
-   * DSH 0.3.0 replaced `requestRejection` with `admit(request)`, which returns
-   * `{ rejection: 401 | 403 | 503 }` or `{ peer }`. Probe `admit` first and keep
-   * the older method as the fallback, so one build works on both generations.
-   * A service that exposes neither API is reported as unusable instead of
-   * silently falling back to the weaker local checks.
+   * 0.2.x: `webServer` dispatches without admission, so the plugin must ask
+   * `connection.requestRejection(request)`.
    *
-   * @param {import('node:http').IncomingMessage} req - the request.
-   * @returns {{ mode: 'enforced', rejection: number | undefined } | { mode: 'absent' } | { mode: 'unusable' }}
-   *   the admission decision, or why no decision could be made.
-   */
-  function admissionOf(req) {
-    const connection = ctx.get('connection')
-    if (connection === undefined) return { mode: 'absent' }
-    try {
-      if (typeof connection.admit === 'function') {
-        const admission = connection.admit(req)
-        if (admission === null || typeof admission !== 'object') {
-          return { mode: 'enforced', rejection: 403 }
-        }
-        return { mode: 'enforced', rejection: admission.rejection }
-      }
-      if (typeof connection.requestRejection === 'function') {
-        return { mode: 'enforced', rejection: connection.requestRejection(req) }
-      }
-    } catch {
-      return { mode: 'enforced', rejection: 403 }
-    }
-    return { mode: 'unusable' }
-  }
-
-  /**
-   * Require the deployment's admission, then the process token on writes.
+   * 0.3.x: `webServer` routes default to `auth: 'required'` and the server
+   * authorizes the request before dispatch, handing the handler a Peer. Do NOT
+   * call `connection.admit(request)` here: it re-runs the browser trust fence,
+   * which rejects the desktop page's `dsh-app://app` Origin (it is not an
+   * http(s) same-authority origin) with 403.
+   *
+   * A deployment without the Connection service keeps the local Origin fence.
    *
    * @param {import('node:http').IncomingMessage} req - the request.
    * @param {import('node:http').ServerResponse} res - the response.
@@ -294,22 +272,23 @@ export function apply(ctx) {
    * @returns {boolean} whether the response was already written.
    */
   function denyUnshared(req, res, write) {
-    const admission = admissionOf(req)
-    if (admission.mode === 'enforced') {
-      if (admission.rejection !== undefined) {
-        sendJson(res, admission.rejection, { error: 'forbidden' })
+    const connection = ctx.get('connection')
+    if (connection === undefined) {
+      if (!originAllowed(req.headers.origin, webOrigin)) {
+        sendJson(res, 403, { error: 'forbidden' })
         return true
       }
-    } else if (admission.mode === 'unusable') {
-      // The service exists but exposes neither `admit` nor `requestRejection`.
-      // Refuse rather than fall back to the weaker local checks.
-      sendJson(res, 503, { error: 'admission unavailable' })
-      return true
-    } else if (!originAllowed(req.headers.origin, webOrigin)) {
-      // Without the Connection service the route keeps its own checks: Origin
-      // for every route, plus the per-process token for writes.
-      sendJson(res, 403, { error: 'forbidden' })
-      return true
+    } else if (typeof connection.requestRejection === 'function') {
+      let rejection
+      try {
+        rejection = connection.requestRejection(req)
+      } catch {
+        rejection = 403
+      }
+      if (rejection !== undefined) {
+        sendJson(res, rejection, { error: 'forbidden' })
+        return true
+      }
     }
     if (write && req.headers['x-dsh-approval-intercept'] !== token) {
       sendJson(res, 403, { error: 'forbidden' })
