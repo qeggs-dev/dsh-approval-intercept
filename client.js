@@ -283,13 +283,34 @@ window.__ModuleLoader__.load({
         }
 
         /**
+         * Resolve the status table on both generations: 0.2.x exposes it as a
+         * property of `uiSession`; 0.3.x provides the separate dotted service
+         * `uiSession.sessionStatus` from another client plugin.
+         */
+        function statusOf() {
+          const fromProperty = ctx.uiSession?.sessionStatus
+          if (fromProperty !== undefined && typeof fromProperty.getSnapshot === 'function' && typeof fromProperty.subscribe === 'function') {
+            return fromProperty
+          }
+          const fromService = typeof ctx.get === 'function' ? ctx.get('uiSession.sessionStatus') : undefined
+          if (fromService !== undefined && typeof fromService.getSnapshot === 'function' && typeof fromService.subscribe === 'function') {
+            return fromService
+          }
+          return undefined
+        }
+
+        let statusRef = undefined
+
+        /**
          * Reconcile the pending approval cards against live jobs.
          */
         function scan() {
           if (stopped) return
+          const status = statusRef ?? statusOf()
+          if (status === undefined) return
           let snapshot
           try {
-            snapshot = ctx.uiSession.sessionStatus.getSnapshot()
+            snapshot = status.getSnapshot()
           } catch {
             return
           }
@@ -327,13 +348,25 @@ window.__ModuleLoader__.load({
         }
 
         ctx.effect(() => {
-          const disposers = [
-            ctx.sessions.list.subscribe(() => {
-              void reportPresence(false)
-              scan()
-            }),
-            ctx.uiSession.sessionStatus.subscribe(() => { scan() }),
-          ]
+          let stoppedHere = false
+          let retry = 0
+          let disposeStatus = () => {}
+          const attachStatus = () => {
+            if (stoppedHere) return
+            const status = statusOf()
+            if (status === undefined) {
+              retry = window.setTimeout(attachStatus, 200)
+              return
+            }
+            statusRef = status
+            disposeStatus = status.subscribe(() => { scan() })
+            scan()
+          }
+          const disposeSessions = ctx.sessions.list.subscribe(() => {
+            void reportPresence(false)
+            scan()
+          })
+          attachStatus()
           void reportPresence(true)
           scan()
           const heartbeat = window.setInterval(() => { void reportPresence(true) }, HEARTBEAT_MS)
@@ -341,16 +374,14 @@ window.__ModuleLoader__.load({
           document.addEventListener('visibilitychange', onVisibility)
           return () => {
             stopped = true
+            stoppedHere = true
+            statusRef = undefined
+            window.clearTimeout(retry)
             window.clearInterval(heartbeat)
             document.removeEventListener('visibilitychange', onVisibility)
+            disposeStatus()
+            disposeSessions?.()
             for (const job of [...jobs.values()]) finish(job, job.noticeId !== '')
-            for (const dispose of disposers) {
-              try {
-                dispose?.()
-              } catch {
-                // A disposed source needs no further cleanup.
-              }
-            }
           }
         }, 'approval-intercept: Session presence and notice companion')
       },
