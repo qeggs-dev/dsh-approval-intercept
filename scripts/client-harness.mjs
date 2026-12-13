@@ -241,6 +241,12 @@ tick(700)
 await flush()
 check('ask does not answer the card', third.answers, [])
 check('ask keeps the card answerable', third.answerable, true)
+// 5b. The asked-away notice must not come back while the card stays pending.
+sessionsList.set(sessionsList.getSnapshot())
+await flush()
+tick(900)
+await flush()
+check('asked notice is not re-raised', noticeCalls().length, 3)
 
 // 6. Timeout leaves the card unanswered.
 const fourth = makePending('approval:4')
@@ -252,6 +258,12 @@ pollStates = ['timeout']
 tick(700)
 await flush()
 check('timeout does not answer the card', fourth.answers, [])
+// 6b. A timed-out notice must not come back while the card stays pending.
+sessionsList.set(sessionsList.getSnapshot())
+await flush()
+tick(900)
+await flush()
+check('timed-out notice is not re-raised', noticeCalls().length, 4)
 
 // 7. A card in the main Session raises no notice.
 const fifth = makePending('approval:5', { sessionId: 'session-main' })
@@ -303,7 +315,25 @@ tick(900)
 await flush()
 check('new background card raises a notice', noticeCalls().length, 6)
 
-// 12. Disposal clears timers and jobs.
+// 12. An ignored notice stays gone while its card remains pending.
+const ignored = makePending('approval:10', { sessionId: 'session-other' })
+publish([ignored])
+await flush()
+tick(900)
+await flush()
+const ignoredRaised = noticeCalls().length
+check('ignored candidate raised a notice', ignoredRaised, 7)
+pollStates = ['dismissed']
+tick(700)
+await flush()
+check('ignored notice keeps the card pending', ignored.answers, [])
+sessionsList.set(sessionsList.getSnapshot())
+await flush()
+tick(900)
+await flush()
+check('ignored notice is not re-raised', noticeCalls().length, ignoredRaised)
+
+// 13. Disposal clears timers and jobs.
 dispose()
 await flush()
 check('dispose cleared every timer', timers.size, 0)

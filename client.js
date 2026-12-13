@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         // Diagnostic surface: readable from the page console, no behaviour.
         if (typeof window !== 'undefined') {
-          window.__APPROVAL_INTERCEPT__ = { version: '1.1.5', applied: true, status: false, error: '' }
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.6', applied: true, status: false, error: '' }
         }
         const pageId = makePageId()
         let token = ''
@@ -74,6 +74,13 @@ window.__ModuleLoader__.load({
         let stopped = false
         /** pending approval key → one notice job. */
         const jobs = new Map()
+        /**
+         * Pending approval keys whose companion notice already ended without a
+         * decision (timeout, dismiss, ask, or poll exhaustion). The approval is
+         * still pending in its Session, but the notice must not come back on
+         * the next scan; the key is released once the pending interaction ends.
+         */
+        const suppressed = new Set()
 
         /**
          * Read the Host's per-process token once.
@@ -187,11 +194,14 @@ window.__ModuleLoader__.load({
          *
          * @param {object} job - the job record.
          * @param {boolean} dismiss - whether the notice should be withdrawn.
+         * @param {boolean} [suppress] - whether the key must not raise another
+         *   notice while its approval stays pending.
          */
-        function finish(job, dismiss) {
+        function finish(job, dismiss, suppress = false) {
           if (job.stopped === true) return
           job.stopped = true
           jobs.delete(job.key)
+          if (suppress) suppressed.add(job.key)
           if (job.timer !== 0) {
             window.clearTimeout(job.timer)
             job.timer = 0
@@ -229,7 +239,7 @@ window.__ModuleLoader__.load({
           if (job.stopped === true) return
           job.polls += 1
           if (job.polls > MAX_POLLS) {
-            finish(job, true)
+            finish(job, true, true)
             return
           }
           const state = await readNoticeState(job.noticeId)
@@ -238,11 +248,17 @@ window.__ModuleLoader__.load({
             job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
             return
           }
-          if (state === 'allow') await answerCard(job, 'allowed-once')
-          else if (state === 'deny') await answerCard(job, 'rejected')
-          // 'ask', 'timeout', 'dismissed', and 'cancelled' leave the card as the
-          // only surface; nothing else to relay.
-          finish(job, false)
+          if (state === 'allow') {
+            await answerCard(job, 'allowed-once')
+            finish(job, false)
+          } else if (state === 'deny') {
+            await answerCard(job, 'rejected')
+            finish(job, false)
+          } else {
+            // 'ask', 'timeout', 'dismissed', and 'cancelled' leave the card as
+            // the only surface. Do not let a later scan raise this notice again.
+            finish(job, false, true)
+          }
         }
 
         /**
@@ -331,6 +347,9 @@ window.__ModuleLoader__.load({
             if (pending.answerable === false) continue
             const key = pending.key
             live.add(key)
+            // A notice that already timed out or was dismissed stays gone
+            // until its approval settles, so a later scan cannot raise it again.
+            if (suppressed.has(key)) continue
             if (sessionId === main) continue
             if (jobs.has(key)) continue
             const job = {
@@ -352,6 +371,10 @@ window.__ModuleLoader__.load({
               continue
             }
             if (!live.has(job.key)) finish(job, job.noticeId !== '')
+          }
+          // Release the suppression once the approval is answered or withdrawn.
+          for (const key of suppressed) {
+            if (!live.has(key)) suppressed.delete(key)
           }
         }
 

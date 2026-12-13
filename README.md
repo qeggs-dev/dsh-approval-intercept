@@ -9,13 +9,13 @@
 - **三种动作**：允许一次、拒绝、在当前会话询问。
   - 允许 / 拒绝通过 `PendingApproval.answer()` 回给同一张卡，不产生额外的用户消息。
   - 「在当前会话询问」向**你正在看的会话**注入一条 user 角色消息（文本英文，模型可见），让该会话的 AI 解释这次请求要做什么、有什么影响；空闲会话会被唤醒，运行中的会话在下一个 step 边界收到（`agent.steer`）。
-- **如实收尾**：超时、左划忽略、卡片在别处被回答时，通知自动撤下；不会替你决定，也不会移动你的视图。
+- **如实收尾**：超时、左划忽略、卡片在别处被回答时，通知自动撤下；不会替你决定，也不会移动你的视图。同一次审批的通知被忽略或超时后**不会再次弹出**，直到它被回答或撤下。
 
 ## 安装
 
 1. 取得插件目录（二选一）：
    - `git clone https://github.com/qeggs-dev/dsh-approval-intercept.git`
-   - 或解压 `dist/local-approval-intercept-1.1.5.tgz` 得到 `package/`
+   - 或解压 `dist/local-approval-intercept-1.1.6.tgz` 得到 `package/`
 2. **Plugins → Add plugin**，选择该目录。
 3. 确认 **审批拦截** 行已启用。
 4. **刷新页面一次**：Client 半不属于已经打开的页面。
