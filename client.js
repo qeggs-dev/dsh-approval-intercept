@@ -357,15 +357,10 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => {
           let stoppedHere = false
-          let retry = 0
           let disposeStatus = () => {}
-          const attachStatus = () => {
-            if (stoppedHere) return
-            const status = statusOf()
-            if (status === undefined) {
-              retry = window.setTimeout(attachStatus, 200)
-              return
-            }
+          let disposeInject = () => {}
+          const attachStatus = (status) => {
+            if (stoppedHere || status === undefined) return
             statusRef = status
             disposeStatus = status.subscribe(() => { scan() })
             if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.status = true
@@ -375,7 +370,27 @@ window.__ModuleLoader__.load({
             void reportPresence(false)
             scan()
           })
-          attachStatus()
+          attachStatus(statusOf())
+          // 0.3.x provides the dotted status service from another client plugin.
+          // Wait for it through the sanctioned inject path; 0.2.x already
+          // attached through the property above and this fiber simply never runs.
+          if (statusRef === undefined && typeof ctx.inject === 'function') {
+            try {
+              disposeInject = ctx.inject(['uiSession.sessionStatus'], (scope) => {
+                if (stoppedHere) return
+                let injected
+                try {
+                  injected = scope['uiSession.sessionStatus']
+                    ?? (typeof scope.get === 'function' ? scope.get('uiSession.sessionStatus') : undefined)
+                } catch {
+                  return
+                }
+                attachStatus(injected)
+              }) ?? (() => {})
+            } catch {
+              // A deployment without the dotted service keeps the 0.2.x path.
+            }
+          }
           void reportPresence(true)
           scan()
           const heartbeat = window.setInterval(() => { void reportPresence(true) }, HEARTBEAT_MS)
@@ -385,10 +400,10 @@ window.__ModuleLoader__.load({
             stopped = true
             stoppedHere = true
             statusRef = undefined
-            window.clearTimeout(retry)
             window.clearInterval(heartbeat)
             document.removeEventListener('visibilitychange', onVisibility)
             disposeStatus()
+            disposeInject()
             disposeSessions?.()
             for (const job of [...jobs.values()]) finish(job, job.noticeId !== '')
           }
