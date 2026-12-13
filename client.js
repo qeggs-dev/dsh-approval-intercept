@@ -64,6 +64,10 @@ window.__ModuleLoader__.load({
     return {
       inject: ['sessions', 'uiSession'],
       apply(ctx) {
+        // Diagnostic surface: readable from the page console, no behaviour.
+        if (typeof window !== 'undefined') {
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.4', applied: true, status: false, error: '' }
+        }
         const pageId = makePageId()
         let token = ''
         let lastPresenceKey = null
@@ -288,13 +292,17 @@ window.__ModuleLoader__.load({
          * `uiSession.sessionStatus` from another client plugin.
          */
         function statusOf() {
-          const fromProperty = ctx.uiSession?.sessionStatus
-          if (fromProperty !== undefined && typeof fromProperty.getSnapshot === 'function' && typeof fromProperty.subscribe === 'function') {
-            return fromProperty
-          }
-          const fromService = typeof ctx.get === 'function' ? ctx.get('uiSession.sessionStatus') : undefined
-          if (fromService !== undefined && typeof fromService.getSnapshot === 'function' && typeof fromService.subscribe === 'function') {
-            return fromService
+          try {
+            const fromProperty = ctx.uiSession?.sessionStatus
+            if (fromProperty !== undefined && typeof fromProperty.getSnapshot === 'function' && typeof fromProperty.subscribe === 'function') {
+              return fromProperty
+            }
+            const fromService = typeof ctx.get === 'function' ? ctx.get('uiSession.sessionStatus') : undefined
+            if (fromService !== undefined && typeof fromService.getSnapshot === 'function' && typeof fromService.subscribe === 'function') {
+              return fromService
+            }
+          } catch {
+            return undefined
           }
           return undefined
         }
@@ -360,6 +368,7 @@ window.__ModuleLoader__.load({
             }
             statusRef = status
             disposeStatus = status.subscribe(() => { scan() })
+            if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.status = true
             scan()
           }
           const disposeSessions = ctx.sessions.list.subscribe(() => {
