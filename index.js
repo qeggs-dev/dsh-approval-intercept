@@ -253,28 +253,40 @@ export function apply(ctx) {
   const byKey = new Map()
 
   /**
-   * Ask the deployment's browser admission whether this request may proceed.
+   * Resolve the deployment's browser admission for one request.
+   *
+   * DSH 0.3.0 replaced `requestRejection` with `admit(request)`, which returns
+   * `{ rejection: 401 | 403 | 503 }` or `{ peer }`. Probe `admit` first and keep
+   * the older method as the fallback, so one build works on both generations.
+   * A service that exposes neither API is reported as unusable instead of
+   * silently falling back to the weaker local checks.
    *
    * @param {import('node:http').IncomingMessage} req - the request.
-   * @param {import('node:http').ServerResponse} res - the response.
-   * @returns {boolean} whether the response was already written.
+   * @returns {{ mode: 'enforced', rejection: number | undefined } | { mode: 'absent' } | { mode: 'unusable' }}
+   *   the admission decision, or why no decision could be made.
    */
-  function denyUnadmitted(req, res) {
+  function admissionOf(req) {
     const connection = ctx.get('connection')
-    if (connection === undefined || typeof connection.requestRejection !== 'function') return false
-    let rejection
+    if (connection === undefined) return { mode: 'absent' }
     try {
-      rejection = connection.requestRejection(req)
+      if (typeof connection.admit === 'function') {
+        const admission = connection.admit(req)
+        if (admission === null || typeof admission !== 'object') {
+          return { mode: 'enforced', rejection: 403 }
+        }
+        return { mode: 'enforced', rejection: admission.rejection }
+      }
+      if (typeof connection.requestRejection === 'function') {
+        return { mode: 'enforced', rejection: connection.requestRejection(req) }
+      }
     } catch {
-      rejection = 403
+      return { mode: 'enforced', rejection: 403 }
     }
-    if (rejection === undefined) return false
-    sendJson(res, rejection, { error: 'forbidden' })
-    return true
+    return { mode: 'unusable' }
   }
 
   /**
-   * Require the process token minted for this page on a write route.
+   * Require the deployment's admission, then the process token on writes.
    *
    * @param {import('node:http').IncomingMessage} req - the request.
    * @param {import('node:http').ServerResponse} res - the response.
@@ -282,11 +294,20 @@ export function apply(ctx) {
    * @returns {boolean} whether the response was already written.
    */
   function denyUnshared(req, res, write) {
-    if (denyUnadmitted(req, res)) return true
-    const hasConnection = ctx.get('connection') !== undefined
-    // Without the Connection service the route keeps its own checks: Origin for
-    // every route, plus the per-process token for writes.
-    if (!hasConnection && !originAllowed(req.headers.origin, webOrigin)) {
+    const admission = admissionOf(req)
+    if (admission.mode === 'enforced') {
+      if (admission.rejection !== undefined) {
+        sendJson(res, admission.rejection, { error: 'forbidden' })
+        return true
+      }
+    } else if (admission.mode === 'unusable') {
+      // The service exists but exposes neither `admit` nor `requestRejection`.
+      // Refuse rather than fall back to the weaker local checks.
+      sendJson(res, 503, { error: 'admission unavailable' })
+      return true
+    } else if (!originAllowed(req.headers.origin, webOrigin)) {
+      // Without the Connection service the route keeps its own checks: Origin
+      // for every route, plus the per-process token for writes.
       sendJson(res, 403, { error: 'forbidden' })
       return true
     }
