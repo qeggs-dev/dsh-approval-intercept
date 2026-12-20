@@ -3,14 +3,16 @@
 ## 离线 harness
 
 ```sh
-node scripts/host-harness.mjs     # Host：纯函数、路由、通知状态机、询问投递、浏览器准入
-node scripts/client-harness.mjs   # Client：卡片先显示、延迟通知、三动作、外部回答、主视图切换、忽略/超时后不重复弹
+node scripts/host-harness.mjs            # Host：纯函数、路由、通知状态机、询问投递、浏览器准入
+node scripts/client-harness.mjs          # Client（无 EventSource 的保底路径）：卡片先显示、延迟通知、三动作、外部回答、主视图切换、忽略/超时后不重复弹
+node scripts/client-events-harness.mjs   # Client（事件驱动路径）：EventSource 帧驱动、稳态零轮询、断开重连与永久失败的保底轮询
 ```
 
-两条 harness 都用假 Host / 假 Session UI，不启动 DSH。
+三条 harness 都用假 Host / 假 Session UI，不启动 DSH。
 
 - Host harness 覆盖：`noticeBody` / `approvalIdentity` / `approvalQuestionText` / `pickAskTarget` / `originAllowed`；token、presence、notice（创建 / 去重 / 查询 / 撤销）、四类按钮结果、超时、未知通知 404、坏 token、外部 Origin、0.2.x `connection.requestRejection` 的 401/403/放行、0.3.x 不再二次调用 `connection.admit`（避免 `dsh-app://app` 页面被信任栅栏 403）、写路由仍校验进程令牌。
-- Client harness 用 `node:vm` 载入 `client.js`，以脚本化 fetch 和手动定时器驱动：初始 presence、延迟 900 ms 才申请通知、通知 payload、allow/deny 回写 `pending.answer`、ask/timeout 不回答、主视图卡不发通知、已结算卡不发通知、外部回答撤下通知、切到该会话撤下通知、忽略/超时后同一 pending 不再重复弹通知、销毁后定时器清空。
+- Client harness 用 `node:vm` 载入 `client.js`，以脚本化 fetch 和手动定时器驱动：初始 presence、延迟 900 ms 才申请通知、通知 payload、allow/deny 回写 `pending.answer`、ask/timeout 不回答、主视图卡不发通知、已结算卡不发通知、外部回答撤下通知、切到该会话撤下通知、忽略/超时后同一 pending 不再重复弹通知、销毁后定时器清空。这条不提供 `EventSource`，验证的是保底轮询路径。
+- Client events harness 用假 `EventSource` 驱动事件路径：有待处理通知才开流、流地址与凭据、通知在流里仍存在时不读状态、稳态 10 秒不读一次通知状态、通知从列表消失时只读一次状态并回答卡片、ask/timeout 抑制重弹、临时断开不启动轮询、永久失败（`CLOSED`）才退回保底轮询、销毁清空定时器。
 
 ## 实机验收
 

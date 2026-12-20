@@ -23,15 +23,17 @@ window.__ModuleLoader__.load({
     const TOKEN_PATH = '/approval-intercept/token'
     const PRESENCE_PATH = '/approval-intercept/presence'
     const NOTICE_PATH = '/approval-intercept/notice'
+    /** The notice plugin's full-state event stream (EventSource, SSE). */
+    const NOTICE_EVENTS_PATH = '/dsh-notice/events'
     const DISMISS_PATH = '/approval-intercept/dismiss'
 
     /** Presence heartbeat: well inside the Host's 30 s validity window. */
     const HEARTBEAT_MS = 10_000
     /** Let the official card render before the companion notice appears. */
     const NOTICE_DELAY_MS = 900
-    /** Notice outcome poll cadence. */
+    /** Fallback notice-state poll cadence, used only without EventSource. */
     const POLL_MS = 700
-    /** Give up polling after roughly one notice lifetime plus slack. */
+    /** Give up the fallback poll after roughly one notice lifetime plus slack. */
     const MAX_POLLS = 240
 
     /**
@@ -66,7 +68,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         // Diagnostic surface: readable from the page console, no behaviour.
         if (typeof window !== 'undefined') {
-          window.__APPROVAL_INTERCEPT__ = { version: '1.1.6', applied: true, status: false, error: '' }
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.7', applied: true, status: false, error: '', noticeEvents: 'idle' }
         }
         const pageId = makePageId()
         let token = ''
@@ -81,6 +83,13 @@ window.__ModuleLoader__.load({
          * the next scan; the key is released once the pending interaction ends.
          */
         const suppressed = new Set()
+        /** EventSource carrying the notice plugin's full state frames. */
+        let noticeStream = null
+        /** True when this page has no usable EventSource and must poll. */
+        let noticeFallback = typeof window.EventSource !== 'function'
+        if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) {
+          window.__APPROVAL_INTERCEPT__.noticeEvents = noticeFallback ? 'fallback' : 'idle'
+        }
 
         /**
          * Read the Host's per-process token once.
@@ -210,9 +219,14 @@ window.__ModuleLoader__.load({
             window.clearTimeout(job.pollTimer)
             job.pollTimer = 0
           }
+          if (job.settleTimer !== 0) {
+            window.clearTimeout(job.settleTimer)
+            job.settleTimer = 0
+          }
           if (dismiss && job.noticeId !== '') {
             void postJson(DISMISS_PATH, { id: job.noticeId }).catch(() => {})
           }
+          closeNoticeStreamIfIdle()
         }
 
         /**
@@ -231,7 +245,136 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * Poll one notice until it settles.
+         * How many jobs still hold a live companion notice.
+         *
+         * @returns {number} notice count.
+         */
+        function waitingNotices() {
+          let count = 0
+          for (const job of jobs.values()) {
+            if (job.stopped !== true && job.noticeId !== '') count += 1
+          }
+          return count
+        }
+
+        /**
+         * Open the notice plugin's event stream while a notice is pending.
+         *
+         * The stream sends the complete notice list on connect and after every
+         * change, so no periodic state read is needed. A notice leaving the list
+         * means it settled; one on-demand read learns which action won.
+         */
+        function openNoticeStream() {
+          if (noticeFallback || noticeStream !== null || typeof window.EventSource !== 'function') return
+          let stream
+          try {
+            stream = new window.EventSource(NOTICE_EVENTS_PATH, { withCredentials: true })
+          } catch {
+            noticeFallback = true
+            return
+          }
+          noticeStream = stream
+          if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.noticeEvents = 'open'
+          stream.onmessage = (event) => {
+            let payload
+            try {
+              payload = JSON.parse(event.data)
+            } catch {
+              return
+            }
+            if (!Array.isArray(payload?.notices)) return
+            const present = new Set()
+            for (const entry of payload.notices) {
+              if (typeof entry?.id === 'string') present.add(entry.id)
+            }
+            for (const job of [...jobs.values()]) {
+              if (job.stopped === true || job.noticeId === '') continue
+              if (!present.has(job.noticeId)) void settleNotice(job)
+            }
+          }
+          stream.onerror = () => {
+            // EventSource reconnects by itself and replays the full state on
+            // open. Only a permanently failed stream falls back to polling.
+            if (stream.readyState !== 2) return
+            if (noticeStream === stream) noticeStream = null
+            noticeFallback = true
+            try {
+              stream.close()
+            } catch {
+              // Already closed.
+            }
+            if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.noticeEvents = 'fallback'
+            for (const job of [...jobs.values()]) {
+              if (job.stopped !== true && job.noticeId !== '' && job.pollTimer === 0) {
+                job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
+              }
+            }
+          }
+        }
+
+        /** Close the event stream once no job holds a notice. */
+        function closeNoticeStreamIfIdle() {
+          if (noticeStream === null || waitingNotices() > 0) return
+          try {
+            noticeStream.close()
+          } catch {
+            // Already closed.
+          }
+          noticeStream = null
+          if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.noticeEvents = 'idle'
+        }
+
+        /**
+         * Relend one settled notice decision to the displayed card.
+         *
+         * @param {object} job - the job record.
+         * @param {string} state - the Host's settled notice state.
+         */
+        async function applyState(job, state) {
+          if (state === 'allow') {
+            await answerCard(job, 'allowed-once')
+            finish(job, false)
+          } else if (state === 'deny') {
+            await answerCard(job, 'rejected')
+            finish(job, false)
+          } else {
+            // 'ask', 'timeout', 'dismissed', and 'cancelled' leave the card as
+            // the only surface. Do not let a later scan raise this notice again.
+            finish(job, false, true)
+          }
+        }
+
+        /**
+         * React to the notice leaving the notice plugin's list: read the Host's
+         * settled state once and relay it. A short retry absorbs the broadcast
+         * vs. settle ordering race.
+         *
+         * @param {object} job - the job record.
+         */
+        async function settleNotice(job) {
+          if (job.stopped === true || job.settling === true) return
+          job.settling = true
+          const state = await readNoticeState(job.noticeId)
+          if (job.stopped === true) return
+          if (state === 'pending' || state === '') {
+            job.settling = false
+            job.settleRetry += 1
+            if (job.settleRetry > 5) {
+              finish(job, false, true)
+              return
+            }
+            job.settleTimer = window.setTimeout(() => {
+              job.settleTimer = 0
+              void settleNotice(job)
+            }, 150)
+            return
+          }
+          job.settling = false
+          await applyState(job, state)
+        }
+
+        /**
+         * Fallback: read one notice until it settles, only without EventSource.
          *
          * @param {object} job - the job record.
          */
@@ -248,17 +391,7 @@ window.__ModuleLoader__.load({
             job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
             return
           }
-          if (state === 'allow') {
-            await answerCard(job, 'allowed-once')
-            finish(job, false)
-          } else if (state === 'deny') {
-            await answerCard(job, 'rejected')
-            finish(job, false)
-          } else {
-            // 'ask', 'timeout', 'dismissed', and 'cancelled' leave the card as
-            // the only surface. Do not let a later scan raise this notice again.
-            finish(job, false, true)
-          }
+          await applyState(job, state)
         }
 
         /**
@@ -295,7 +428,10 @@ window.__ModuleLoader__.load({
               return
             }
             job.noticeId = result.id
-            job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
+            openNoticeStream()
+            if (noticeFallback) {
+              job.pollTimer = window.setTimeout(() => { void poll(job) }, POLL_MS)
+            }
           } catch {
             // No notice is not an error: the card is still the primary surface.
             finish(job, false)
@@ -360,6 +496,9 @@ window.__ModuleLoader__.load({
               timer: 0,
               pollTimer: 0,
               polls: 0,
+              settleTimer: 0,
+              settleRetry: 0,
+              settling: false,
               stopped: false,
             }
             jobs.set(key, job)
@@ -429,6 +568,14 @@ window.__ModuleLoader__.load({
             disposeInject()
             disposeSessions?.()
             for (const job of [...jobs.values()]) finish(job, job.noticeId !== '')
+            if (noticeStream !== null) {
+              try {
+                noticeStream.close()
+              } catch {
+                // Already closed.
+              }
+              noticeStream = null
+            }
           }
         }, 'approval-intercept: Session presence and notice companion')
       },

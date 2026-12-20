@@ -18,7 +18,7 @@
 | 拒绝 | Client 半调用 `pending.answer('rejected')` |
 | 在当前会话询问 | Host 把这次请求的简短描述作为消息发给你正在看的会话（见 §4） |
 
-按钮结果由 Host 记录为通知状态（`allow` / `deny` / `ask` / `timeout` / `dismissed` / `cancelled`）；持有该卡的页面每 700 ms 轮询一次，读到 `allow` / `deny` 时才回答卡片。
+按钮结果由 Host 记录为通知状态（`allow` / `deny` / `ask` / `timeout` / `dismissed` / `cancelled`）。持有该卡的页面只在有通知待处理期间订阅通知插件的 `/dsh-notice/events` 事件流（每帧是完整通知列表）：看到自己的通知离开列表时，向 Host 读**一次**状态，读到 `allow` / `deny` 才回答卡片；没有常驻轮询。只有当页面没有 `EventSource`、或事件流永久失效（`CLOSED`）时，才退回 700 ms 的保底轮询（上限 240 次）；事件流临时断线由 `EventSource` 自动重连并在 `open` 时重放全量状态。
 
 超时（120 秒）、左划忽略、卡片在别处被回答、页面切到该 Session、或通知被宿主撤下时：通知消失，**卡片保持原状**，由用户直接在卡上决定。
 
@@ -48,4 +48,4 @@ Client 半每 10 秒上报一次「主对话当前显示的 Session」：
 
 ## 6. 去重
 
-同一张卡被多个页面持有（多窗口）时，通知按 `sessionId + callId + toolName + reason` 去重：先到的创建通知，后到的复用同一个 id 并一起轮询；按钮结果对所有页面一致。
+同一张卡被多个页面持有（多窗口）时，通知按 `sessionId + callId + toolName + reason` 去重：先到的创建通知，后到的复用同一个 id 并一起订阅同一事件流；按钮结果对所有页面一致。
