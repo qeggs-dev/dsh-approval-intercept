@@ -12,7 +12,7 @@ node scripts/client-events-harness.mjs   # Client（事件驱动路径）：Even
 
 - Host harness 覆盖：`noticeBody` / `approvalIdentity` / `approvalQuestionText` / `pickAskTarget` / `originAllowed`；token、presence、notice（创建 / 去重 / 查询 / 撤销）、四类按钮结果、超时、未知通知 404、坏 token、外部 Origin、0.2.x `connection.requestRejection` 的 401/403/放行、0.3.x 不再二次调用 `connection.admit`（避免 `dsh-app://app` 页面被信任栅栏 403）、写路由仍校验进程令牌。
 - Client harness 用 `node:vm` 载入 `client.js`，以脚本化 fetch 和手动定时器驱动：初始 presence、延迟 900 ms 才申请通知、通知 payload、allow/deny 回写 `pending.answer`、ask/timeout 不回答、主视图卡不发通知、已结算卡不发通知、外部回答撤下通知、切到该会话撤下通知、忽略/超时后同一 pending 不再重复弹通知、销毁后定时器清空。这条不提供 `EventSource`，验证的是保底轮询路径。
-- Client events harness 用假 `EventSource` 驱动事件路径：有待处理通知才开流、流地址与凭据、通知在流里仍存在时不读状态、稳态 10 秒不读一次通知状态、通知从列表消失时只读一次状态并回答卡片、ask/timeout 抑制重弹、临时断开不启动轮询、永久失败（`CLOSED`）才退回保底轮询、销毁清空定时器。
+- Client events harness 用假 `EventSource` 驱动事件路径：有待处理通知才开流、流地址与凭据、通知在流里仍存在时不读状态、稳态 10 秒不读一次通知状态、通知从列表消失时只读一次状态并回答卡片、ask/timeout 抑制重弹、临时断开不启动轮询、永久失败（`CLOSED`）才退回保底轮询、销毁清空定时器。status 属性不存在时，先注入 0.4.0-alpha.1 的关联键 `uiSession:sessionStatus`（并断言它是第一个 inject 依赖），旧的 `uiSession.sessionStatus` 作为第二个回退依赖保留；0.3.x 的属性路径由不提供 `EventSource` 的 client harness 覆盖。
 
 ## 实机验收
 

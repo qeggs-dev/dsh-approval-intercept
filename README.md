@@ -16,7 +16,7 @@
 
 1. 取得插件目录（二选一）：
    - `git clone https://github.com/qeggs-dev/dsh-approval-intercept.git`
-   - 或解压 `dist/local-approval-intercept-1.1.7.tgz` 得到 `package/`
+   - 或解压 `dist/local-approval-intercept-1.1.8.tgz` 得到 `package/`
 2. **Plugins → Add plugin**，选择该目录。
 3. 确认 **审批拦截** 行已启用。
 4. **刷新页面一次**：Client 半不属于已经打开的页面。
@@ -34,13 +34,13 @@
 
 - [行为](docs/behavior.md)：卡片先显示、通知时机、三个动作、presence 与询问目标。
 - [边界](docs/boundaries.md)：未打开会话、主视图判定、子代理、多窗口、超时与刷新。
-- [验证](docs/verification.md)：两条离线 harness 与实机验收步骤。
+- [验证](docs/verification.md)：三条离线 harness 与实机验收步骤。
 
 ## 环境
 
-- DSH 0.2.x（Host 与 Web UI），依赖宿主提供的 `notice`、`webServer`、`agents` 服务。
+- DSH 0.2.x–0.4.0-alpha.1（Host 与 Web UI），依赖宿主提供的 `notice`、`webServer`、`agents` 服务。
 - 浏览器准入按版本分流：0.2.x 在插件内调用 `connection.requestRejection(request)`；0.3.x 的 `webServer` 在分发前要求 Peer（默认 `auth: 'required'`），插件不再二次调用连接准入（对桌面页 `dsh-app://app` 重跑信任栅栏会 403）。没有 Connection 服务时退回 Origin + 进程令牌。
-- Client 半兼容 0.3.x 的加载顺序：状态表 `uiSession.sessionStatus` 已从 `uiSession` 的属性拆成独立服务，启动时若尚未提供，会等待并重试订阅，不会因 `undefined.subscribe` 让整个 Client 半失效。
+- Client 半兼容状态表的加载顺序与关联服务键迁移：0.4.0-alpha.1 起 Cordis 关联键从 `uiSession.sessionStatus` 改为 `uiSession:sessionStatus`（属性访问 `ctx.uiSession.sessionStatus` 不变）；插件优先用新键（`ctx.get` / `ctx.inject`），旧键保留为回退，0.2.x 的属性路径仍然最先尝试。
 
 ## English
 

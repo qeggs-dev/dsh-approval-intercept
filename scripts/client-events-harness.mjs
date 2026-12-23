@@ -188,14 +188,32 @@ if (registration === undefined) throw new Error('client module did not register'
 const plugin = registration.factory(() => {})
 
 let effectDisposer
+const STATUS_NEW = 'uiSession:sessionStatus'
+const STATUS_OLD = 'uiSession.sessionStatus'
+let statusProvided = false
+const injectCalls = []
+const injectCallbacks = []
+const provideStatus = (callback) => {
+  callback({ [STATUS_NEW]: sessionStatus, get: (name) => (name === STATUS_NEW ? sessionStatus : undefined) })
+}
+// 0.4.0-alpha.1 shape: no sessionStatus property on uiSession; the associate
+// service is reached through ctx.get('uiSession:sessionStatus') / ctx.inject.
 const ctx = {
   sessions: { list: sessionsList },
-  uiSession: { sessionStatus },
+  uiSession: {},
   effect(fn) {
     effectDisposer = fn()
     return effectDisposer
   },
-  get() { return undefined },
+  get(name) {
+    return statusProvided && name === STATUS_NEW ? sessionStatus : undefined
+  },
+  inject(deps, callback) {
+    injectCalls.push([...deps])
+    injectCallbacks.push({ deps: [...deps], callback })
+    if (statusProvided && deps.includes(STATUS_NEW)) provideStatus(callback)
+    return () => {}
+  },
 }
 
 const checks = []
@@ -216,6 +234,16 @@ await flush()
 
 check('apply opens no event stream before a notice exists', FakeEventSource.instances.length, 0)
 check('client marker starts idle', sandbox.window.__APPROVAL_INTERCEPT__.noticeEvents, 'idle')
+check('status waits for the associate service', sandbox.window.__APPROVAL_INTERCEPT__.status, false)
+check('inject waits for the 0.4.0 associate key first', injectCalls[0], [STATUS_NEW])
+check('inject keeps the legacy associate key as fallback', injectCalls[1], [STATUS_OLD])
+// Provide the 0.4.0-alpha.1 associate key and fire its inject callback only.
+statusProvided = true
+for (const entry of injectCallbacks) {
+  if (entry.deps.includes(STATUS_NEW)) provideStatus(entry.callback)
+}
+await flush()
+check('status attaches through the 0.4.0 associate key', sandbox.window.__APPROVAL_INTERCEPT__.status, true)
 
 // 1. Raising a notice opens one stream; steady state reads nothing.
 const first = makePending('approval:1')

@@ -25,6 +25,10 @@ window.__ModuleLoader__.load({
     const NOTICE_PATH = '/approval-intercept/notice'
     /** The notice plugin's full-state event stream (EventSource, SSE). */
     const NOTICE_EVENTS_PATH = '/dsh-notice/events'
+    /** Cordis associate key of the status table from DSH 0.4.0-alpha.1 on. */
+    const STATUS_ASSOCIATE = 'uiSession:sessionStatus'
+    /** Older associate key (DSH 0.3.x); still compatible at runtime in 0.4. */
+    const STATUS_ASSOCIATE_LEGACY = 'uiSession.sessionStatus'
     const DISMISS_PATH = '/approval-intercept/dismiss'
 
     /** Presence heartbeat: well inside the Host's 30 s validity window. */
@@ -68,7 +72,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         // Diagnostic surface: readable from the page console, no behaviour.
         if (typeof window !== 'undefined') {
-          window.__APPROVAL_INTERCEPT__ = { version: '1.1.7', applied: true, status: false, error: '', noticeEvents: 'idle' }
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.8', applied: true, status: false, error: '', noticeEvents: 'idle' }
         }
         const pageId = makePageId()
         let token = ''
@@ -439,19 +443,31 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * Resolve the status table on both generations: 0.2.x exposes it as a
-         * property of `uiSession`; 0.3.x provides the separate dotted service
-         * `uiSession.sessionStatus` from another client plugin.
+         * Whether a value is the status table (snapshot + subscription).
+         *
+         * @param {object} value - candidate service.
+         * @returns {boolean} true when usable.
+         */
+        function usableStatus(value) {
+          return value !== undefined && value !== null
+            && typeof value.getSnapshot === 'function' && typeof value.subscribe === 'function'
+        }
+
+        /**
+         * Resolve the status table across generations: 0.2.x exposes it as a
+         * property of `uiSession`; 0.3.x provides the associate service
+         * `uiSession.sessionStatus`; 0.4.0-alpha.1+ renames that associate key
+         * to `uiSession:sessionStatus` (property access is unchanged).
          */
         function statusOf() {
           try {
             const fromProperty = ctx.uiSession?.sessionStatus
-            if (fromProperty !== undefined && typeof fromProperty.getSnapshot === 'function' && typeof fromProperty.subscribe === 'function') {
-              return fromProperty
-            }
-            const fromService = typeof ctx.get === 'function' ? ctx.get('uiSession.sessionStatus') : undefined
-            if (fromService !== undefined && typeof fromService.getSnapshot === 'function' && typeof fromService.subscribe === 'function') {
-              return fromService
+            if (usableStatus(fromProperty)) return fromProperty
+            if (typeof ctx.get === 'function') {
+              const current = ctx.get(STATUS_ASSOCIATE)
+              if (usableStatus(current)) return current
+              const legacy = ctx.get(STATUS_ASSOCIATE_LEGACY)
+              if (usableStatus(legacy)) return legacy
             }
           } catch {
             return undefined
@@ -522,7 +538,7 @@ window.__ModuleLoader__.load({
           let disposeStatus = () => {}
           let disposeInject = () => {}
           const attachStatus = (status) => {
-            if (stoppedHere || status === undefined) return
+            if (stoppedHere || statusRef !== undefined || !usableStatus(status)) return
             statusRef = status
             disposeStatus = status.subscribe(() => { scan() })
             if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.status = true
@@ -533,24 +549,37 @@ window.__ModuleLoader__.load({
             scan()
           })
           attachStatus(statusOf())
-          // 0.3.x provides the dotted status service from another client plugin.
-          // Wait for it through the sanctioned inject path; 0.2.x already
-          // attached through the property above and this fiber simply never runs.
+          // 0.3.x provides the status table as `uiSession.sessionStatus`;
+          // 0.4.0-alpha.1 renames the associate key to `uiSession:sessionStatus`.
+          // Wait for both through the sanctioned inject path; 0.2.x already
+          // attached through the property above and these fibers simply never run.
           if (statusRef === undefined && typeof ctx.inject === 'function') {
-            try {
-              disposeInject = ctx.inject(['uiSession.sessionStatus'], (scope) => {
-                if (stoppedHere) return
-                let injected
+            const disposers = []
+            for (const key of [STATUS_ASSOCIATE, STATUS_ASSOCIATE_LEGACY]) {
+              try {
+                disposers.push(ctx.inject([key], (scope) => {
+                  if (stoppedHere) return
+                  let injected
+                  try {
+                    injected = scope[key]
+                      ?? (typeof scope.get === 'function' ? scope.get(key) : undefined)
+                  } catch {
+                    return
+                  }
+                  attachStatus(injected)
+                }) ?? (() => {}))
+              } catch {
+                // A deployment without this associate key keeps the other path.
+              }
+            }
+            disposeInject = () => {
+              for (const dispose of disposers) {
                 try {
-                  injected = scope['uiSession.sessionStatus']
-                    ?? (typeof scope.get === 'function' ? scope.get('uiSession.sessionStatus') : undefined)
+                  dispose?.()
                 } catch {
-                  return
+                  // A disposed fiber needs no further cleanup.
                 }
-                attachStatus(injected)
-              }) ?? (() => {})
-            } catch {
-              // A deployment without the dotted service keeps the 0.2.x path.
+              }
             }
           }
           void reportPresence(true)
