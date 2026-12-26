@@ -12,7 +12,7 @@ a companion notice with allow / reject / ask actions.
 ## Install
 
 1. Open **Plugins** in DSH.
-2. **Add plugin** → choose `local-approval-intercept-1.1.8.tgz` from this bundle
+2. **Add plugin** → choose `local-approval-intercept-1.1.9.tgz` from this bundle
    (or the `approval-intercept/` directory).
 3. Confirm the new **审批拦截** row is enabled.
 4. Reload the page once: the Client half is not part of the page that was

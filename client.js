@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         // Diagnostic surface: readable from the page console, no behaviour.
         if (typeof window !== 'undefined') {
-          window.__APPROVAL_INTERCEPT__ = { version: '1.1.8', applied: true, status: false, error: '', noticeEvents: 'idle' }
+          window.__APPROVAL_INTERCEPT__ = { version: '1.1.9', applied: true, status: false, error: '', noticeEvents: 'idle', statusSource: '' }
         }
         const pageId = makePageId()
         let token = ''
@@ -462,12 +462,21 @@ window.__ModuleLoader__.load({
         function statusOf() {
           try {
             const fromProperty = ctx.uiSession?.sessionStatus
-            if (usableStatus(fromProperty)) return fromProperty
+            if (usableStatus(fromProperty)) {
+              statusOrigin = 'property'
+              return fromProperty
+            }
             if (typeof ctx.get === 'function') {
               const current = ctx.get(STATUS_ASSOCIATE)
-              if (usableStatus(current)) return current
+              if (usableStatus(current)) {
+                statusOrigin = `service:${STATUS_ASSOCIATE}`
+                return current
+              }
               const legacy = ctx.get(STATUS_ASSOCIATE_LEGACY)
-              if (usableStatus(legacy)) return legacy
+              if (usableStatus(legacy)) {
+                statusOrigin = `service:${STATUS_ASSOCIATE_LEGACY}`
+                return legacy
+              }
             }
           } catch {
             return undefined
@@ -476,6 +485,7 @@ window.__ModuleLoader__.load({
         }
 
         let statusRef = undefined
+        let statusOrigin = ''
 
         /**
          * Reconcile the pending approval cards against live jobs.
@@ -537,18 +547,21 @@ window.__ModuleLoader__.load({
           let stoppedHere = false
           let disposeStatus = () => {}
           let disposeInject = () => {}
-          const attachStatus = (status) => {
+          const attachStatus = (status, origin) => {
             if (stoppedHere || statusRef !== undefined || !usableStatus(status)) return
             statusRef = status
             disposeStatus = status.subscribe(() => { scan() })
-            if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) window.__APPROVAL_INTERCEPT__.status = true
+            if (typeof window !== 'undefined' && window.__APPROVAL_INTERCEPT__) {
+              window.__APPROVAL_INTERCEPT__.status = true
+              window.__APPROVAL_INTERCEPT__.statusSource = origin
+            }
             scan()
           }
           const disposeSessions = ctx.sessions.list.subscribe(() => {
             void reportPresence(false)
             scan()
           })
-          attachStatus(statusOf())
+          attachStatus(statusOf(), statusOrigin)
           // 0.3.x provides the status table as `uiSession.sessionStatus`;
           // 0.4.0-alpha.1 renames the associate key to `uiSession:sessionStatus`.
           // Wait for both through the sanctioned inject path; 0.2.x already
@@ -566,7 +579,7 @@ window.__ModuleLoader__.load({
                   } catch {
                     return
                   }
-                  attachStatus(injected)
+                  attachStatus(injected, `inject:${key}`)
                 }) ?? (() => {}))
               } catch {
                 // A deployment without this associate key keeps the other path.

@@ -26,6 +26,16 @@ node scripts/client-events-harness.mjs   # Client（事件驱动路径）：Even
 8. 在 B 的卡上直接回答：A 的通知随即撤下。
 9. 页面切到 B：之后再产生的同会话卡不再发通知。
 
+## DSH 0.4.0-alpha.1 实机验收
+
+1. 页面内 `window.__APPROVAL_INTERCEPT__`：`version` 为当前版本，`applied: true`，`status: true`，`statusSource` 指出状态表的来源（`property` 属性访问 / `service:uiSession:sessionStatus` 新键 / `inject:uiSession:sessionStatus` 新键等待后注入 / `service:uiSession.sessionStatus`、`inject:uiSession.sessionStatus` 旧键回退）；`[data-slot-error]` 为 0，页面无由旧键回退引起的异常。裸 `curl` 访问 `/approval-intercept/token`、`/notice` 为 401；页面内 fetch 为 200。
+2. 页面停在主视图会话 A；后台会话 B 触发审批，约 1 秒内出现通知卡，`noticeEvents` 为 `open`。
+3. 通知点「允许一次」：B 的官方卡消失、工具按 `allowed-once` 继续；通知消失，`noticeEvents` 回到 `idle`（没有其他待处理通知时）。
+4. 通知点「拒绝」：B 得到 `rejected`。
+5. 通知点「在当前会话询问」：A 收到解释消息，B 的卡保持等待。
+6. 忽略 / 120 秒超时：通知消失，B 的卡仍在，且同一次审批不会再次弹通知。
+7. 页面切到 B 后，B 的新审批不再发通知。
+
 ## 已核对 / 未核对
 
 - 已核对：两条 harness 的退出码与断言数；Host 路由从页面（带浏览器凭据）可用、裸 `curl` 被 401；通知卡在页面里的标题 / 正文 / 三按钮；按钮结果回写到卡片的 `outcome`。

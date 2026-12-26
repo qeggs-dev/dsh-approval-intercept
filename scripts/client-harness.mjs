@@ -196,6 +196,7 @@ await flush()
 // Initial presence report (token + presence).
 check('initial token fetch', calls.some((call) => call.url === TOKEN_PATH), true)
 check('initial presence report', presenceCalls().some((call) => JSON.parse(call.body).sessionId === 'session-main'), true)
+check('status attached through the 0.2.x/0.3.x property', sandbox.window.__APPROVAL_INTERCEPT__.statusSource, 'property')
 
 // 1. A card in another Session is not noticed immediately.
 const first = makePending('approval:1', { reason: '删除临时目录' })

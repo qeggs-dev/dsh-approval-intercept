@@ -244,6 +244,7 @@ for (const entry of injectCallbacks) {
 }
 await flush()
 check('status attaches through the 0.4.0 associate key', sandbox.window.__APPROVAL_INTERCEPT__.status, true)
+check('status source names the new inject key', sandbox.window.__APPROVAL_INTERCEPT__.statusSource, `inject:${STATUS_NEW}`)
 
 // 1. Raising a notice opens one stream; steady state reads nothing.
 const first = makePending('approval:1')
